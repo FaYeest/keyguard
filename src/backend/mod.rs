@@ -1,6 +1,7 @@
 //! Backend abstraction (`KeyboardBackend`) and production Win32 implementation.
 
 pub mod pnputil;
+pub mod setupapi;
 
 use std::sync::OnceLock;
 
@@ -22,7 +23,7 @@ pub trait KeyboardBackend: Send + Sync {
 }
 
 /// Production Windows backend backed by hidden `pnputil.exe`, Win32 Registry/Shell,
-/// and (wired in Task 6) SetupAPI/CfgMgr32 keyboard enumeration.
+/// and SetupAPI/CfgMgr32 keyboard enumeration.
 #[derive(Debug, Default)]
 pub struct Win32Backend {
     capabilities: OnceLock<OsCapabilities>,
@@ -43,7 +44,7 @@ impl KeyboardBackend for Win32Backend {
     }
 
     fn enumerate_keyboards(&self) -> Result<Vec<KeyboardDevice>, String> {
-        Err("SetupAPI enumeration not yet wired (Task 6)".to_string())
+        setupapi::enumerate_keyboards()
     }
 
     fn execute_action(
@@ -76,16 +77,16 @@ mod tests {
     fn assert_backend_send_sync<T: KeyboardBackend>() {}
 
     #[test]
-    fn test_win32_backend_is_send_sync_and_enumerate_stub_reports_task6() {
+    fn test_win32_backend_is_send_sync_and_enumerates_keyboards() {
         assert_backend_send_sync::<Win32Backend>();
 
         let backend = Win32Backend::new();
-        let err = backend
+        let devices = backend
             .enumerate_keyboards()
-            .expect_err("Task 5 leaves SetupAPI enumeration as a Task 6 stub");
+            .expect("Win32Backend::enumerate_keyboards must succeed read-only on Windows");
         assert!(
-            err.contains("Task 6"),
-            "expected Task 6 placeholder message, got: {err}"
+            !devices.is_empty(),
+            "expected at least one keyboard devnode from Win32Backend"
         );
     }
 }
