@@ -133,6 +133,46 @@ impl PersistedState {
             self.history.drain(..excess);
         }
     }
+
+    /// Canonicalizes deserialized or hand-edited state in place:
+    /// - Normalizes alias keys via [`normalize_instance_id`], trims alias values,
+    ///   drops empty keys/values, and deterministically prefers already-canonical
+    ///   uppercase keys when case-colliding entries exist.
+    /// - Normalizes `managed_disabled_ids` via [`normalize_instance_id`] and drops empty IDs.
+    /// - Caps `history` to the newest [`MAX_HISTORY_ENTRIES`] entries.
+    pub fn normalize(&mut self) {
+        let mut normalized_aliases = BTreeMap::new();
+        let mut canonical_keys = BTreeSet::new();
+
+        for (raw_key, raw_value) in std::mem::take(&mut self.aliases) {
+            let key = normalize_instance_id(&raw_key);
+            let value = raw_value.trim();
+            if key.is_empty() || value.is_empty() {
+                continue;
+            }
+
+            if raw_key == key {
+                canonical_keys.insert(key.clone());
+                normalized_aliases.insert(key, value.to_string());
+            } else if !canonical_keys.contains(&key) {
+                normalized_aliases
+                    .entry(key)
+                    .or_insert_with(|| value.to_string());
+            }
+        }
+        self.aliases = normalized_aliases;
+
+        self.managed_disabled_ids = std::mem::take(&mut self.managed_disabled_ids)
+            .into_iter()
+            .map(|id| normalize_instance_id(&id))
+            .filter(|id| !id.is_empty())
+            .collect();
+
+        if self.history.len() > MAX_HISTORY_ENTRIES {
+            let excess = self.history.len() - MAX_HISTORY_ENTRIES;
+            self.history.drain(..excess);
+        }
+    }
 }
 
 /// Resolves the state file location from an optional `LOCALAPPDATA` value,
@@ -249,10 +289,13 @@ pub fn load_state(path: &Path) -> LoadReport {
 
     let json_bytes = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
     match serde_json::from_slice::<PersistedState>(json_bytes) {
-        Ok(state) if state.schema_version == CURRENT_SCHEMA_VERSION => LoadReport {
-            state,
-            recovered_from_corruption: false,
-        },
+        Ok(mut state) if state.schema_version == CURRENT_SCHEMA_VERSION => {
+            state.normalize();
+            LoadReport {
+                state,
+                recovered_from_corruption: false,
+            }
+        }
         _ => {
             backup_corrupt_file(path);
             LoadReport {
@@ -267,7 +310,7 @@ pub fn load_state(path: &Path) -> LoadReport {
 ///
 /// Ensures parent directories exist, flushes and calls `sync_all()` on the temporary
 /// file, closes the handle, and replaces `path` atomically (`MoveFileExW` on Windows).
-/// Cleans up the `.tmp` file if any step fails.
+/// Cleans up the `.tmp` file if any step fails after creating it.
 pub fn save_state_atomic(path: &Path, state: &PersistedState) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -279,13 +322,14 @@ pub fn save_state_atomic(path: &Path, state: &PersistedState) -> io::Result<()> 
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
 
     let tmp_path = tmp_state_path(path);
+    let mut file = File::create(&tmp_path)?;
     let write_result: io::Result<()> = (|| {
-        let mut file = File::create(&tmp_path)?;
         file.write_all(&bytes)?;
         file.flush()?;
         file.sync_all()?;
         Ok(())
     })();
+    drop(file);
 
     if let Err(err) = write_result {
         let _ = std::fs::remove_file(&tmp_path);
@@ -816,5 +860,131 @@ mod tests {
         assert!(txt.contains("RebootRequired"));
         assert!(txt.contains("3010"));
         assert!(txt.contains("pnputil /disable-device /force succeeded; reboot required"));
+    }
+
+    #[test]
+    fn test_load_state_normalizes_hand_edited_json_and_caps_history() {
+        let dir = TempTestDir::new("normalize");
+        let state_path = dir.path().join("state.json");
+
+        let history_entries: Vec<HistoryEntry> = (0..205).map(sample_history).collect();
+        let raw_json = serde_json::json!({
+            "schema_version": 1,
+            "language": "Id",
+            "theme": "Dark",
+            "aliases": {
+                " acpi\\msi0007\\4&2c29d78a&0 ": "  Desk Laptop  ",
+                "hid\\vid_1234&pid_5678\\1": "Lowercase Loser",
+                "HID\\VID_1234&PID_5678\\1": "  Canonical Winner  ",
+                " hid\\vid_2222&pid_3333\\2 ": "Padded Loser",
+                "HID\\VID_2222&PID_3333\\2": "Canonical Winner 2",
+                "HID\\VID_9999&PID_0001\\3": "   \t ",
+                "   ": "Dropped Empty Key"
+            },
+            "managed_disabled_ids": [
+                " acpi\\msi0007\\4&2c29d78a&0 ",
+                "ACPI\\MSI0007\\4&2C29D78A&0",
+                "  ",
+                "hid\\vid_1234&pid_5678\\1"
+            ],
+            "history": history_entries
+        });
+
+        std::fs::write(
+            &state_path,
+            serde_json::to_vec_pretty(&raw_json).expect("serialize raw hand-edited json"),
+        )
+        .expect("write hand-edited state.json");
+
+        let mut report = load_state(&state_path);
+        assert!(!report.recovered_from_corruption);
+        assert_eq!(report.state.language, LocalePref::Id);
+        assert_eq!(report.state.theme, ThemePref::Dark);
+
+        assert_eq!(
+            report.state.alias_for(r"ACPI\MSI0007\4&2C29D78A&0"),
+            Some("Desk Laptop")
+        );
+        assert_eq!(
+            report.state.alias_for(r"acpi\msi0007\4&2c29d78a&0"),
+            Some("Desk Laptop")
+        );
+        assert_eq!(
+            report.state.alias_for(r"hid\vid_1234&pid_5678\1"),
+            Some("Canonical Winner")
+        );
+        assert_eq!(
+            report.state.alias_for(r"hid\vid_2222&pid_3333\2"),
+            Some("Canonical Winner 2")
+        );
+        assert_eq!(report.state.alias_for(r"HID\VID_9999&PID_0001\3"), None);
+        assert_eq!(report.state.aliases.len(), 3);
+        assert!(
+            report
+                .state
+                .aliases
+                .keys()
+                .all(|key| key == &normalize_instance_id(key))
+        );
+
+        assert!(report.state.is_managed_disabled(r"ACPI\MSI0007\4&2C29D78A&0"));
+        assert!(report.state.is_managed_disabled(r"acpi\msi0007\4&2c29d78a&0"));
+        assert!(report.state.is_managed_disabled(r"HID\VID_1234&PID_5678\1"));
+        assert_eq!(report.state.managed_disabled_ids.len(), 2);
+
+        report.state.mark_enabled(r"acpi\msi0007\4&2c29d78a&0");
+        assert!(!report.state.is_managed_disabled(r"ACPI\MSI0007\4&2C29D78A&0"));
+        assert_eq!(report.state.managed_disabled_ids.len(), 1);
+
+        assert_eq!(report.state.history.len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(report.state.history.first().unwrap().detail, "entry-5");
+        assert_eq!(report.state.history.last().unwrap().detail, "entry-204");
+    }
+
+    #[test]
+    fn test_save_state_atomic_cleans_up_tmp_when_replace_fails() {
+        let dir = TempTestDir::new("replace-fail");
+        let target_as_dir = dir.path().join("state.json");
+        let tmp_path = dir.path().join("state.json.tmp");
+        std::fs::create_dir_all(&target_as_dir).expect("create directory at target path");
+
+        let result = save_state_atomic(&target_as_dir, &PersistedState::default());
+        assert!(result.is_err());
+        assert!(!tmp_path.exists());
+        assert!(target_as_dir.is_dir());
+    }
+
+    #[test]
+    fn test_load_state_recovers_from_unreadable_path_and_supports_utf8_bom() {
+        // Non-NotFound read error (existing directory at state.json) returns clean defaults
+        // with recovered_from_corruption = true and never panics.
+        let dir = TempTestDir::new("unreadable-and-bom");
+        let dir_as_state = dir.path().join("state.json");
+        std::fs::create_dir_all(&dir_as_state).expect("create directory at state path");
+
+        let unreadable_report = load_state(&dir_as_state);
+        assert!(unreadable_report.recovered_from_corruption);
+        assert_eq!(unreadable_report.state, PersistedState::default());
+
+        // UTF-8 BOM-prefixed valid JSON loads cleanly without corruption recovery.
+        let bom_dir = TempTestDir::new("utf8-bom");
+        let bom_state_path = bom_dir.path().join("state.json");
+        let mut expected = PersistedState {
+            language: LocalePref::Id,
+            theme: ThemePref::Light,
+            ..PersistedState::default()
+        };
+        expected.set_alias(r"acpi\msi0007\4&2c29d78a&0", "BOM Keyboard");
+        expected.mark_disabled(r"acpi\msi0007\4&2c29d78a&0");
+        expected.push_history(sample_history(42));
+
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(&serde_json::to_vec_pretty(&expected).expect("serialize state"));
+        std::fs::write(&bom_state_path, &bytes).expect("write BOM-prefixed state.json");
+
+        let bom_report = load_state(&bom_state_path);
+        assert!(!bom_report.recovered_from_corruption);
+        assert_eq!(bom_report.state, expected);
+        assert!(!bom_dir.path().join("state.json.corrupt.bak").exists());
     }
 }
