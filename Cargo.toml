@@ -1,0 +1,47 @@
+[package]
+name = "keyguard"
+version = "0.1.0"
+edition = "2024"
+description = "KeyGuard — Laptop Keyboard Manager"
+
+[lib]
+name = "keyguard"
+path = "src/lib.rs"
+
+[[bin]]
+name = "keyguard"
+path = "src/main.rs"
+
+[dependencies]
+iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "crisp", "tokio"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_Globalization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+rfd = "0.18"
+
+[build-dependencies]
+tauri-winres = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+# Scaffold pins dependencies consumed across Tasks 2-9 (`iced`, `chrono`, `rfd`, `serde_json`).
+[lints.cargo]
+unused_dependencies = "allow"
