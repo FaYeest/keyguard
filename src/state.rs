@@ -360,6 +360,14 @@ impl AppState {
                 let Some(device) = self.find_device(&instance_id).cloned() else {
                     return SideEffect::None;
                 };
+                if self.is_pending_restart(&device.instance_id) {
+                    let lang = self.current_language();
+                    self.set_toast(
+                        ToastLevel::Info,
+                        tr(lang, TextKey::PendingRestartTitle).to_string(),
+                    );
+                    return SideEffect::None;
+                }
                 if !device.present || device.status != DeviceStatus::Enabled {
                     return SideEffect::None;
                 }
@@ -478,11 +486,28 @@ impl AppState {
                 SideEffect::None
             }
             Message::RequestRestartModal => {
+                if self.countdown.is_some() {
+                    self.modal = ModalState::None;
+                    let lang = self.current_language();
+                    self.set_toast(
+                        ToastLevel::Warning,
+                        tr(lang, TextKey::ToastCountdownBlocked).to_string(),
+                    );
+                    return SideEffect::None;
+                }
                 self.modal = ModalState::ConfirmRestart;
                 SideEffect::None
             }
             Message::ConfirmRestartWindows => {
                 self.modal = ModalState::None;
+                if self.countdown.is_some() {
+                    let lang = self.current_language();
+                    self.set_toast(
+                        ToastLevel::Warning,
+                        tr(lang, TextKey::ToastCountdownBlocked).to_string(),
+                    );
+                    return SideEffect::None;
+                }
                 if let Err(err) = self.backend.restart_windows() {
                     let lang = self.current_language();
                     self.set_toast(
@@ -567,6 +592,14 @@ impl AppState {
         self.devices
             .iter()
             .filter(|d| d.status == DeviceStatus::Disabled)
+            .collect()
+    }
+
+    /// Returns all keyboard devices eligible for 1-Click Restore (disabled or awaiting restart).
+    pub fn restorable_devices(&self) -> Vec<&KeyboardDevice> {
+        self.devices
+            .iter()
+            .filter(|d| d.status == DeviceStatus::Disabled || self.is_pending_restart(&d.instance_id))
             .collect()
     }
 
@@ -712,9 +745,10 @@ impl AppState {
                 tr(lang, TextKey::ToastSaveStateFailed),
                 &err.to_string(),
             );
-            // Never downgrade a critical Error alert (e.g. close-guard revert failure) to Warning.
+            // Preserve existing Error and Warning toasts (e.g. close-guard revert failure
+            // or Win10 NeedsWin11Force compatibility warning) rather than clobbering them.
             if let Some(ref mut existing) = self.toast {
-                if existing.level == ToastLevel::Error {
+                if matches!(existing.level, ToastLevel::Error | ToastLevel::Warning) {
                     existing.message.push(' ');
                     existing.message.push_str(&warning);
                     return;
@@ -724,10 +758,27 @@ impl AppState {
         }
     }
 
+    fn prune_pending_restart_ids(&mut self) {
+        let devices = &self.devices;
+        self.pending_restart_ids.retain(|norm_id| {
+            devices
+                .iter()
+                .find(|d| normalize_instance_id(&d.instance_id) == *norm_id)
+                .is_some_and(|d| {
+                    d.present
+                        && !matches!(
+                            d.status,
+                            DeviceStatus::Disabled | DeviceStatus::Disconnected
+                        )
+                })
+        });
+    }
+
     fn refresh_devices(&mut self) {
         match self.backend.enumerate_keyboards() {
             Ok(list) => {
                 self.devices = list;
+                self.prune_pending_restart_ids();
                 self.reconcile_confirm_disable_modal();
             }
             Err(err) => {
@@ -752,7 +803,10 @@ impl AppState {
             self.modal = ModalState::None;
             return;
         };
-        if !updated.present || updated.status != DeviceStatus::Enabled {
+        if !updated.present
+            || updated.status != DeviceStatus::Enabled
+            || self.is_pending_restart(&updated.instance_id)
+        {
             self.modal = ModalState::None;
             return;
         }
@@ -806,11 +860,38 @@ impl AppState {
             ModalState::None | ModalState::ConfirmRestart => return,
         };
 
-        // Re-verify against current device snapshot right before execution.
+        // Fresh live re-enumeration right before execution to eliminate TOCTOU lockout races
+        // (e.g. fallback USB keyboard unplugged milliseconds before Confirm was clicked).
+        match self.backend.enumerate_keyboards() {
+            Ok(list) => {
+                self.devices = list;
+                self.prune_pending_restart_ids();
+            }
+            Err(err) => {
+                self.modal = ModalState::None;
+                let lang = self.current_language();
+                self.set_toast(
+                    ToastLevel::Error,
+                    format_with_detail(tr(lang, TextKey::ToastEnumerateFailed), &err),
+                );
+                return;
+            }
+        }
+
+        // Re-verify against the fresh live device snapshot right before execution.
         let Some(current_device) = self.find_device(&modal_device.instance_id).cloned() else {
             self.modal = ModalState::None;
             return;
         };
+        if self.is_pending_restart(&current_device.instance_id) {
+            self.modal = ModalState::None;
+            let lang = self.current_language();
+            self.set_toast(
+                ToastLevel::Info,
+                tr(lang, TextKey::PendingRestartTitle).to_string(),
+            );
+            return;
+        }
         if !current_device.present || current_device.status != DeviceStatus::Enabled {
             self.modal = ModalState::None;
             return;
@@ -932,10 +1013,13 @@ impl AppState {
                 self.persisted.mark_enabled(&target_device.instance_id);
                 self.pending_restart_ids.remove(&norm_id);
                 if trigger != RevertTrigger::CloseGuard {
-                    self.set_toast(
-                        ToastLevel::Success,
-                        tr(lang, TextKey::ToastAutoReverted).to_string(),
-                    );
+                    let success_key = match trigger {
+                        RevertTrigger::Manual => TextKey::ToastEnableSuccess,
+                        RevertTrigger::AutoTimeout | RevertTrigger::CloseGuard => {
+                            TextKey::ToastAutoReverted
+                        }
+                    };
+                    self.set_toast(ToastLevel::Success, tr(lang, success_key).to_string());
                 }
                 self.save_persisted_state();
                 self.refresh_devices();
@@ -943,10 +1027,12 @@ impl AppState {
             }
             ActionOutcome::Failed { exit_code, output }
             | ActionOutcome::NeedsWin11Force { exit_code, output } => {
-                // Pin seconds_left to 0 so TickSecond does not spam retries while keeping
-                // the Retry button, disable-lock guard, and close-guard active.
-                if let Some(ref mut active) = self.countdown {
-                    active.seconds_left = 0;
+                // Only pin seconds_left to 0 for AutoTimeout/CloseGuard (preventing TickSecond
+                // spin-loops). Preserve remaining auto-revert time if a Manual retry fails.
+                if matches!(trigger, RevertTrigger::AutoTimeout | RevertTrigger::CloseGuard) {
+                    if let Some(ref mut active) = self.countdown {
+                        active.seconds_left = 0;
+                    }
                 }
                 let base_key = match trigger {
                     RevertTrigger::CloseGuard => TextKey::CloseGuardRevertFailedAlert,
@@ -966,13 +1052,13 @@ impl AppState {
 
     fn handle_undo_pending_restart(&mut self, instance_id: &str) {
         let norm_id = normalize_instance_id(instance_id);
-        if norm_id.is_empty() {
+        if norm_id.is_empty() || !self.pending_restart_ids.contains(&norm_id) {
             return;
         }
 
         let target_device = match self.find_device(&norm_id).cloned() {
             Some(device) => device,
-            None if self.pending_restart_ids.contains(&norm_id) => {
+            None => {
                 let lang = self.current_language();
                 let name = self
                     .persisted
@@ -980,7 +1066,6 @@ impl AppState {
                     .unwrap_or_else(|| tr(lang, TextKey::UnnamedKeyboard));
                 fallback_device(instance_id, name)
             }
-            None => return,
         };
 
         let display_name = self.display_name_for(&target_device);
@@ -1025,8 +1110,44 @@ impl AppState {
     }
 
     fn handle_restore_all_disabled(&mut self) {
-        let targets: Vec<KeyboardDevice> = self.disabled_devices().into_iter().cloned().collect();
         let lang = self.current_language();
+        let mut seen = BTreeSet::new();
+        let mut targets: Vec<KeyboardDevice> = Vec::new();
+
+        for device in self.disabled_devices() {
+            let norm_id = normalize_instance_id(&device.instance_id);
+            if !norm_id.is_empty() && seen.insert(norm_id) {
+                targets.push(device.clone());
+            }
+        }
+
+        let pending_ids: Vec<String> = self.pending_restart_ids.iter().cloned().collect();
+        for norm_id in pending_ids {
+            if !norm_id.is_empty() && seen.insert(norm_id.clone()) {
+                let device = self.find_device(&norm_id).cloned().unwrap_or_else(|| {
+                    let name = self
+                        .persisted
+                        .alias_for(&norm_id)
+                        .unwrap_or_else(|| tr(lang, TextKey::UnnamedKeyboard));
+                    fallback_device(&norm_id, name)
+                });
+                targets.push(device);
+            }
+        }
+
+        if let Some(ref countdown) = self.countdown {
+            let norm_id = normalize_instance_id(&countdown.instance_id);
+            if !norm_id.is_empty() && seen.insert(norm_id) {
+                let device = self
+                    .find_device(&countdown.instance_id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        fallback_device(&countdown.instance_id, &countdown.display_name)
+                    });
+                targets.push(device);
+            }
+        }
+
         if targets.is_empty() {
             self.set_toast(
                 ToastLevel::Info,
@@ -2293,5 +2414,336 @@ mod tests {
                 message: tr(Language::En, TextKey::ToastRestoreAllPartial).to_string(),
             })
         );
+    }
+
+    #[test]
+    fn test_restore_all_includes_pending_restart_and_active_countdown_devices() {
+        // Case A: Exit-3010 Pending Restart device (still Enabled in SetupAPI) is restored
+        // by RestoreAllDisabled and surfaced by restorable_devices() while disabled_devices() stays strict.
+        let dir_a = TempTestDir::new("restore-all-pending");
+        let ps2 = internal_ps2(DeviceStatus::Enabled);
+        let ps2_id = ps2.instance_id.clone();
+        let usb = external_usb(
+            r"HID\VID_3434&PID_0221\7&1234&0&0000",
+            Some("Keychron K2 Pro"),
+            DeviceStatus::Enabled,
+        );
+
+        let backend_a = Arc::new(MockBackend::new(win11_caps(), vec![ps2.clone(), usb.clone()]));
+        backend_a.push_outcome(ActionOutcome::RebootRequired); // Disable returns 3010
+        backend_a.push_outcome(ActionOutcome::Applied); // RestoreAll Enable succeeds
+
+        let mut state_a = AppState::new(backend_a.clone(), dir_a.state_path(), Language::En, true);
+        state_a.update(Message::RequestDisable(ps2_id.clone()));
+        state_a.update(Message::ModalForceToggled(true));
+        state_a.update(Message::ConfirmDisableAction);
+
+        assert!(state_a.is_pending_restart(&ps2_id));
+        assert!(state_a.disabled_devices().is_empty());
+        assert_eq!(state_a.restorable_devices().len(), 1);
+        assert_eq!(state_a.restorable_devices()[0].instance_id, ps2_id);
+
+        state_a.update(Message::RestoreAllDisabled);
+        assert!(!state_a.is_pending_restart(&ps2_id));
+        assert!(!state_a.persisted.is_managed_disabled(&ps2_id));
+        assert!(state_a.restorable_devices().is_empty());
+        let actions_a = backend_a.executed_actions();
+        assert_eq!(actions_a.len(), 2);
+        assert_eq!(actions_a[1].0, ActionKind::Enable);
+        assert_eq!(actions_a[1].1, ps2_id);
+        assert_eq!(
+            state_a.toast,
+            Some(ToastBanner {
+                level: ToastLevel::Success,
+                message: tr(Language::En, TextKey::ToastRestoreAllSuccess).to_string(),
+            })
+        );
+
+        // Case B: Active countdown device with stale device cache (still Enabled or missing
+        // from self.devices because refresh failed) is STILL restored & countdown cleared.
+        let dir_b = TempTestDir::new("restore-all-countdown");
+        let backend_b = Arc::new(MockBackend::new(win11_caps(), vec![ps2.clone(), usb.clone()]));
+        backend_b.push_outcome(ActionOutcome::Applied); // Disable succeeds -> starts countdown
+        backend_b.push_outcome(ActionOutcome::Applied); // RestoreAll Enable succeeds
+
+        let mut state_b = AppState::new(backend_b.clone(), dir_b.state_path(), Language::En, true);
+        state_b.update(Message::RequestDisable(ps2_id.clone()));
+        state_b.update(Message::ModalForceToggled(true));
+        state_b.update(Message::ConfirmDisableAction);
+        assert!(state_b.countdown.is_some());
+
+        // Simulate stale cache where the countdown device is missing from self.devices.
+        state_b.devices = vec![usb];
+        assert!(state_b.disabled_devices().is_empty());
+
+        state_b.update(Message::RestoreAllDisabled);
+        assert!(state_b.countdown.is_none());
+        assert!(!state_b.persisted.is_managed_disabled(&ps2_id));
+        let actions_b = backend_b.executed_actions();
+        assert_eq!(actions_b.len(), 2);
+        assert_eq!(actions_b[1].0, ActionKind::Enable);
+        assert_eq!(actions_b[1].1, ps2_id);
+        assert_eq!(
+            state_b.toast,
+            Some(ToastBanner {
+                level: ToastLevel::Success,
+                message: tr(Language::En, TextKey::ToastRestoreAllSuccess).to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn test_restart_modal_and_confirm_blocked_while_countdown_active() {
+        let dir = TempTestDir::new("restart-blocked-countdown");
+        let ps2 = internal_ps2(DeviceStatus::Enabled);
+        let ps2_id = ps2.instance_id.clone();
+        let usb = external_usb(
+            r"HID\VID_3434&PID_0221\7&1234&0&0000",
+            Some("Keychron K2 Pro"),
+            DeviceStatus::Enabled,
+        );
+
+        let backend = Arc::new(MockBackend::new(win11_caps(), vec![ps2, usb]));
+        backend.push_outcome(ActionOutcome::Applied);
+
+        let mut state = AppState::new(backend.clone(), dir.state_path(), Language::En, true);
+        state.update(Message::RequestDisable(ps2_id));
+        state.update(Message::ModalForceToggled(true));
+        state.update(Message::ConfirmDisableAction);
+        assert!(state.countdown.is_some());
+
+        state.update(Message::RequestRestartModal);
+        assert_eq!(state.modal, ModalState::None);
+        assert_eq!(
+            state.toast,
+            Some(ToastBanner {
+                level: ToastLevel::Warning,
+                message: tr(Language::En, TextKey::ToastCountdownBlocked).to_string(),
+            })
+        );
+        assert_eq!(backend.restart_call_count(), 0);
+
+        // Even if ConfirmRestartWindows is dispatched directly during countdown, block it!
+        state.modal = ModalState::ConfirmRestart;
+        state.update(Message::ConfirmRestartWindows);
+        assert_eq!(state.modal, ModalState::None);
+        assert_eq!(backend.restart_call_count(), 0);
+        assert_eq!(
+            state.toast,
+            Some(ToastBanner {
+                level: ToastLevel::Warning,
+                message: tr(Language::En, TextKey::ToastCountdownBlocked).to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn test_failed_manual_revert_preserves_remaining_timer_for_auto_revert() {
+        let dir = TempTestDir::new("manual-revert-preserves-timer");
+        let ps2 = internal_ps2(DeviceStatus::Enabled);
+        let ps2_id = ps2.instance_id.clone();
+        let usb = external_usb(
+            r"HID\VID_3434&PID_0221\7&1234&0&0000",
+            Some("Keychron K2 Pro"),
+            DeviceStatus::Enabled,
+        );
+
+        let backend = Arc::new(MockBackend::new(win11_caps(), vec![ps2, usb]));
+        backend.push_outcome(ActionOutcome::Applied); // Disable
+        backend.push_outcome(ActionOutcome::Failed {
+            exit_code: 5,
+            output: "Transient lock".to_string(),
+        }); // Manual RevertCountdownNow fails
+        backend.push_outcome(ActionOutcome::Failed {
+            exit_code: 5,
+            output: "Still busy".to_string(),
+        }); // Manual RequestEnable on countdown device fails
+        backend.push_outcome(ActionOutcome::Applied); // Auto-revert at 0 succeeds
+
+        let mut state = AppState::new(backend.clone(), dir.state_path(), Language::En, true);
+        state.update(Message::RequestDisable(ps2_id.clone()));
+        state.update(Message::ModalForceToggled(true));
+        state.update(Message::ConfirmDisableAction);
+
+        // Tick 3 seconds down to 12.
+        for _ in 0..3 {
+            state.update(Message::TickSecond);
+        }
+        assert_eq!(state.countdown.as_ref().map(|c| c.seconds_left), Some(12));
+
+        // Transient manual revert failure via RevertCountdownNow must NOT kill seconds_left.
+        state.update(Message::RevertCountdownNow);
+        assert_eq!(state.countdown.as_ref().map(|c| c.seconds_left), Some(12));
+        assert_eq!(state.toast.as_ref().map(|t| t.level), Some(ToastLevel::Error));
+
+        // Transient manual revert failure via RequestEnable must also preserve seconds_left.
+        state.update(Message::RequestEnable(ps2_id.clone()));
+        assert_eq!(state.countdown.as_ref().map(|c| c.seconds_left), Some(12));
+        assert_eq!(state.toast.as_ref().map(|t| t.level), Some(ToastLevel::Error));
+
+        // Remaining 12 ticks reach 0 and trigger automatic revert!
+        for _ in 0..12 {
+            state.update(Message::TickSecond);
+        }
+        assert!(state.countdown.is_none());
+        assert!(!state.persisted.is_managed_disabled(&ps2_id));
+        assert_eq!(
+            state.toast,
+            Some(ToastBanner {
+                level: ToastLevel::Success,
+                message: tr(Language::En, TextKey::ToastAutoReverted).to_string(),
+            })
+        );
+        assert_eq!(backend.executed_actions().len(), 4);
+
+        // Also verify successful manual revert shows ToastEnableSuccess (not ToastAutoReverted).
+        backend.push_outcome(ActionOutcome::Applied); // Disable
+        backend.push_outcome(ActionOutcome::Applied); // Manual RevertCountdownNow
+        state.update(Message::RequestDisable(ps2_id));
+        state.update(Message::ModalForceToggled(true));
+        state.update(Message::ConfirmDisableAction);
+        state.update(Message::RevertCountdownNow);
+        assert!(state.countdown.is_none());
+        assert_eq!(
+            state.toast,
+            Some(ToastBanner {
+                level: ToastLevel::Success,
+                message: tr(Language::En, TextKey::ToastEnableSuccess).to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn test_confirm_disable_re_enumerates_and_blocks_toctou_unplug_escalation() {
+        let dir = TempTestDir::new("toctou-confirm");
+        let ps2 = internal_ps2(DeviceStatus::Enabled);
+        let ps2_id = ps2.instance_id.clone();
+        let usb = external_usb(
+            r"HID\VID_3434&PID_0221\7&1234&0&0000",
+            Some("Keychron K2 Pro"),
+            DeviceStatus::Enabled,
+        );
+
+        let backend = Arc::new(MockBackend::new(win11_caps(), vec![ps2.clone(), usb]));
+        let mut state = AppState::new(backend.clone(), dir.state_path(), Language::En, true);
+
+        // Open modal while 2 keyboards are active (normal /force modal, not last keyboard).
+        state.update(Message::RequestDisable(ps2_id.clone()));
+        state.update(Message::ModalForceToggled(true));
+        assert!(state.can_confirm_disable());
+
+        // Fallback USB keyboard is unplugged WITHOUT any prior HotplugDetected message!
+        backend.set_devices(Ok(vec![ps2.clone()]));
+
+        // ConfirmDisableAction must re-enumerate live devices, detect escalation, block Disable,
+        // and upgrade the modal to require typed "DISABLE".
+        state.update(Message::ConfirmDisableAction);
+        assert!(backend.executed_actions().is_empty());
+        match &state.modal {
+            ModalState::ConfirmDisable {
+                is_last_keyboard,
+                typed_confirm,
+                ..
+            } => {
+                assert!(*is_last_keyboard);
+                assert!(typed_confirm.is_empty());
+            }
+            other => panic!("expected escalated ConfirmDisable modal, got {other:?}"),
+        }
+        assert!(!state.can_confirm_disable());
+
+        // If fresh enumeration fails during ConfirmDisableAction, fail closed with Error toast.
+        state.update(Message::ModalTypedConfirmChanged("DISABLE".to_string()));
+        assert!(state.can_confirm_disable());
+        backend.set_devices(Err("SetupAPI transient failure".to_string()));
+        state.update(Message::ConfirmDisableAction);
+        assert!(backend.executed_actions().is_empty());
+        assert_eq!(state.modal, ModalState::None);
+        assert_eq!(state.toast.as_ref().map(|t| t.level), Some(ToastLevel::Error));
+    }
+
+    #[test]
+    fn test_pending_restart_guards_reject_duplicate_disable_prune_stale_and_ignore_duplicate_undo() {
+        let dir = TempTestDir::new("pending-restart-guards");
+        let ps2 = internal_ps2(DeviceStatus::Enabled);
+        let ps2_id = ps2.instance_id.clone();
+        let usb = external_usb(
+            r"HID\VID_3434&PID_0221\7&1234&0&0000",
+            Some("Keychron K2 Pro"),
+            DeviceStatus::Enabled,
+        );
+
+        let backend = Arc::new(MockBackend::new(win11_caps(), vec![ps2.clone(), usb.clone()]));
+        backend.push_outcome(ActionOutcome::RebootRequired); // Disable returns 3010
+        backend.push_outcome(ActionOutcome::Applied); // First Undo succeeds
+
+        let mut state = AppState::new(backend.clone(), dir.state_path(), Language::En, true);
+        state.update(Message::RequestDisable(ps2_id.clone()));
+        state.update(Message::ModalForceToggled(true));
+        state.update(Message::ConfirmDisableAction);
+        assert!(state.is_pending_restart(&ps2_id));
+
+        // 1) RequestDisable on an already pending-restart device must NOT reopen ConfirmDisable.
+        state.update(Message::DismissToast);
+        state.update(Message::RequestDisable(ps2_id.clone()));
+        assert_eq!(state.modal, ModalState::None);
+        assert_eq!(
+            state.toast,
+            Some(ToastBanner {
+                level: ToastLevel::Info,
+                message: tr(Language::En, TextKey::PendingRestartTitle).to_string(),
+            })
+        );
+
+        // 2) UndoPendingRestart succeeds once; duplicate UndoPendingRestart is a clean no-op.
+        state.update(Message::UndoPendingRestart(ps2_id.clone()));
+        assert!(!state.is_pending_restart(&ps2_id));
+        assert_eq!(backend.executed_actions().len(), 2);
+        assert_eq!(state.persisted.history.len(), 2);
+
+        state.update(Message::UndoPendingRestart(ps2_id.clone()));
+        assert_eq!(backend.executed_actions().len(), 2);
+        assert_eq!(state.persisted.history.len(), 2);
+
+        // 3) Re-enter pending restart, then observe live device becoming Disabled -> pruned on refresh.
+        backend.push_outcome(ActionOutcome::RebootRequired);
+        state.update(Message::RequestDisable(ps2_id.clone()));
+        state.update(Message::ModalForceToggled(true));
+        state.update(Message::ConfirmDisableAction);
+        assert!(state.is_pending_restart(&ps2_id));
+
+        backend.set_devices(Ok(vec![internal_ps2(DeviceStatus::Disabled), usb]));
+        state.update(Message::RefreshDevices);
+        assert!(!state.is_pending_restart(&ps2_id));
+    }
+
+    #[test]
+    fn test_save_state_failure_preserves_existing_warning_toast() {
+        let dir = TempTestDir::new("save-fail-preserve-warn");
+        let blocked_state_path = dir.path().join("blocked_state.json");
+        let ps2 = internal_ps2(DeviceStatus::Enabled);
+        let ps2_id = ps2.instance_id.clone();
+        let usb = external_usb(
+            r"HID\VID_3434&PID_0221\7&1234&0&0000",
+            Some("Keychron K2 Pro"),
+            DeviceStatus::Enabled,
+        );
+
+        let backend = Arc::new(MockBackend::new(win10_caps(), vec![ps2, usb]));
+        backend.push_outcome(ActionOutcome::NeedsWin11Force {
+            exit_code: 50,
+            output: "Not supported".to_string(),
+        });
+
+        let mut state = AppState::new(backend, blocked_state_path.clone(), Language::En, true);
+        std::fs::create_dir_all(&blocked_state_path).expect("block state_path with directory");
+
+        state.update(Message::RequestDisable(ps2_id));
+        state.update(Message::ConfirmDisableAction);
+
+        let toast = state.toast.as_ref().expect("expected combined warning toast");
+        assert_eq!(toast.level, ToastLevel::Warning);
+        assert!(toast.message.contains(tr(Language::En, TextKey::Win10NeedsForceBanner)));
+        assert!(toast.message.contains(tr(Language::En, TextKey::ToastSaveStateFailed)));
     }
 }
