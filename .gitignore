@@ -1,0 +1,7 @@
+/target
+/.superpowers
+/.worktrees
+**/*.rs.bk
+*.log
+.DS_Store
+Thumbs.db
