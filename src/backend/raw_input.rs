@@ -23,9 +23,9 @@ use iced::futures::channel::mpsc::UnboundedReceiver;
 
 use crate::model::normalize_instance_id;
 
-/// Returns `true` when `segment` is a Win32 device interface GUID segment such as
-/// `{884b96c3-56ef-11d1-bc8c-00a0c91405dd}` (optionally followed by a `\...`
-/// interface reference string).
+/// Returns `true` when `segment` is a standard Win32 device interface GUID segment
+/// formatted as `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}` (36-char `8-4-4-4-12` hex
+/// inside braces, optionally followed by a `\...` interface reference string).
 fn is_interface_guid_segment(segment: &str) -> bool {
     let trimmed = segment.trim();
     let Some(rest) = trimmed.strip_prefix('{') else {
@@ -37,11 +37,17 @@ fn is_interface_guid_segment(segment: &str) -> bool {
     let inside = &rest[..close_idx];
     let after = &rest[close_idx + 1..];
 
-    !inside.is_empty()
-        && inside
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-        && (after.is_empty() || after.starts_with('\\'))
+    let bytes = inside.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+
+    let valid_guid = bytes.iter().enumerate().all(|(idx, &byte)| match idx {
+        8 | 13 | 18 | 23 => byte == b'-',
+        _ => byte.is_ascii_hexdigit(),
+    });
+
+    valid_guid && (after.is_empty() || after.starts_with('\\'))
 }
 
 /// Normalizes a Win32 Raw Input `RIDI_DEVICENAME` path into a canonical PnP
@@ -103,8 +109,8 @@ mod win32 {
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::ptr::null_mut;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use iced::futures::channel::mpsc::UnboundedSender;
     use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
@@ -134,11 +140,19 @@ mod win32 {
 
     /// Monotonically increasing ComCtl32 subclass ID so distinct guards never collide.
     static NEXT_SUBCLASS_ID: AtomicUsize = AtomicUsize::new(0x4B47_0001);
-    /// Reference count of active keyboard Raw Input registrations in this process.
-    static ACTIVE_REGISTRATIONS: AtomicUsize = AtomicUsize::new(0);
+    /// Serializes process-wide keyboard `RegisterRawInputDevices` attach/detach
+    /// calls together with the active registration count so an off-thread `Drop`
+    /// can never race `RIDEV_REMOVE` past a concurrent attach.
+    ///
+    /// Never acquired from `raw_input_subclass_proc` or held across subclass
+    /// install/remove calls, avoiding any window-message re-entrancy deadlock.
+    static REGISTRATION_LOCK: Mutex<usize> = Mutex::new(0);
 
     pub(super) struct SubclassState {
-        tx: UnboundedSender<String>,
+        /// Cleared immediately on `RawInputGuard::drop` (and `WM_NCDESTROY`) so
+        /// downstream receivers observe channel closure right away even if the
+        /// guard drops off the UI thread while `hwnd` remains open.
+        tx: Mutex<Option<UnboundedSender<String>>>,
         /// Set to `false` on `RawInputGuard::drop` so messages are ignored immediately
         /// even if the guard is dropped from a non-UI thread.
         active: AtomicBool,
@@ -184,26 +198,42 @@ mod win32 {
     impl Drop for RawInputGuard {
         fn drop(&mut self) {
             self.state.active.store(false, Ordering::Release);
+            // Release the sender outside the mutex so channel closure is immediate
+            // even if `RawInputGuard` drops from a non-UI thread before `WM_NCDESTROY`.
+            let dropped_tx = {
+                self.state
+                    .tx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+            };
+            drop(dropped_tx);
 
-            // Decrement the process-wide registration count; only send `RIDEV_REMOVE`
-            // when the last active guard drops.
-            let prev = ACTIVE_REGISTRATIONS.fetch_sub(1, Ordering::AcqRel);
-            if prev == 1 {
-                let remove_device = RAWINPUTDEVICE {
-                    usUsagePage: HID_USAGE_PAGE_GENERIC,
-                    usUsage: HID_USAGE_GENERIC_KEYBOARD,
-                    dwFlags: RIDEV_REMOVE,
-                    // Microsoft docs require `hwndTarget == NULL` with `RIDEV_REMOVE`.
-                    hwndTarget: null_mut(),
-                };
-                // SAFETY: `remove_device` is a valid stack `RAWINPUTDEVICE` with
-                // `dwFlags = RIDEV_REMOVE` and `hwndTarget = null_mut()`.
-                unsafe {
-                    RegisterRawInputDevices(
-                        &remove_device,
-                        1,
-                        size_of::<RAWINPUTDEVICE>() as u32,
-                    );
+            // Serialize count decrement + `RIDEV_REMOVE` under `REGISTRATION_LOCK`
+            // so a concurrent `attach_raw_input_to_hwnd` cannot have its fresh
+            // registration clobbered by a delayed off-thread `RIDEV_REMOVE`.
+            {
+                let mut active_count = REGISTRATION_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *active_count = active_count.saturating_sub(1);
+                if *active_count == 0 {
+                    let remove_device = RAWINPUTDEVICE {
+                        usUsagePage: HID_USAGE_PAGE_GENERIC,
+                        usUsage: HID_USAGE_GENERIC_KEYBOARD,
+                        dwFlags: RIDEV_REMOVE,
+                        // Microsoft docs require `hwndTarget == NULL` with `RIDEV_REMOVE`.
+                        hwndTarget: null_mut(),
+                    };
+                    // SAFETY: `remove_device` is a valid stack `RAWINPUTDEVICE` with
+                    // `dwFlags = RIDEV_REMOVE` and `hwndTarget = null_mut()`.
+                    unsafe {
+                        RegisterRawInputDevices(
+                            &remove_device,
+                            1,
+                            size_of::<RAWINPUTDEVICE>() as u32,
+                        );
+                    }
                 }
             }
 
@@ -237,8 +267,8 @@ mod win32 {
                 }
             }
             // If dropped from another thread while `hwnd` is still alive, `active` is
-            // already `false` (no further events emitted) and `WM_NCDESTROY` on the
-            // UI thread will remove the subclass and release the remaining `Arc` ref.
+            // already `false`, `tx` is already closed, and `WM_NCDESTROY` on the UI
+            // thread will remove the subclass and release the remaining `Arc` ref.
         }
     }
 
@@ -320,7 +350,10 @@ mod win32 {
                 let state = unsafe { &*(dwrefdata as *const SubclassState) };
                 if state.active.load(Ordering::Acquire) {
                     if let Some(instance_id) = read_raw_input_device_instance_id(lparam) {
-                        let _ = state.tx.unbounded_send(instance_id);
+                        let tx_guard = state.tx.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(tx) = tx_guard.as_ref() {
+                            let _ = tx.unbounded_send(instance_id);
+                        }
                     }
                 }
             }
@@ -335,6 +368,8 @@ mod win32 {
                 // and `Arc::from_raw` below.
                 let state = unsafe { &*(dwrefdata as *const SubclassState) };
                 state.active.store(false, Ordering::Release);
+                let dropped_tx = { state.tx.lock().unwrap_or_else(|e| e.into_inner()).take() };
+                drop(dropped_tx);
                 state.attached.swap(false, Ordering::AcqRel)
             } else {
                 false
@@ -388,7 +423,7 @@ mod win32 {
 
         let subclass_id = NEXT_SUBCLASS_ID.fetch_add(1, Ordering::Relaxed);
         let state = Arc::new(SubclassState {
-            tx,
+            tx: Mutex::new(Some(tx)),
             active: AtomicBool::new(true),
             attached: AtomicBool::new(true),
         });
@@ -419,13 +454,32 @@ mod win32 {
             hwndTarget: raw_hwnd,
         };
 
-        // SAFETY: `rid` is a valid stack `RAWINPUTDEVICE` targeting `raw_hwnd` with
-        // `dwFlags = 0` (focused-only, never `RIDEV_INPUTSINK`).
-        let registered =
-            unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) };
-        if registered == 0 {
-            let err = unsafe { GetLastError() };
-            // Roll back the installed subclass cleanly.
+        // Hold `REGISTRATION_LOCK` strictly around `RegisterRawInputDevices` and
+        // the active count update so a concurrent off-thread `RawInputGuard::drop`
+        // cannot emit `RIDEV_REMOVE` after this attach succeeds.
+        let register_err = {
+            let mut active_count = REGISTRATION_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // SAFETY: `rid` is a valid stack `RAWINPUTDEVICE` targeting `raw_hwnd`
+            // with `dwFlags = 0` (focused-only, never `RIDEV_INPUTSINK`).
+            let registered =
+                unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) };
+            if registered != 0 {
+                *active_count += 1;
+                None
+            } else {
+                // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
+                Some(unsafe { GetLastError() })
+            }
+        };
+
+        if let Some(err) = register_err {
+            state.active.store(false, Ordering::Release);
+            let dropped_tx = { state.tx.lock().unwrap_or_else(|e| e.into_inner()).take() };
+            drop(dropped_tx);
+
+            // Roll back the installed subclass cleanly outside `REGISTRATION_LOCK`.
             let removed = unsafe {
                 RemoveWindowSubclass(raw_hwnd, Some(raw_input_subclass_proc), subclass_id)
             };
@@ -439,8 +493,6 @@ mod win32 {
                 "RegisterRawInputDevices failed with Win32 error {err}"
             ));
         }
-
-        ACTIVE_REGISTRATIONS.fetch_add(1, Ordering::AcqRel);
 
         Ok(RawInputGuard {
             hwnd,
@@ -639,6 +691,29 @@ mod tests {
         );
         assert_eq!(
             normalize_raw_input_path(r"\\?\ACPI#MSI0007#4&2c29d78a&0#{}"),
+            None
+        );
+        // Reject non-8-4-4-4-12 GUID shapes
+        assert_eq!(
+            normalize_raw_input_path(r"\\?\ACPI#MSI0007#4&2c29d78a&0#{deadbeef}"),
+            None
+        );
+        assert_eq!(
+            normalize_raw_input_path(
+                r"\\?\ACPI#MSI0007#4&2c29d78a&0#{884b96c3-56ef-11d1-bc8c-00a0c91405d}"
+            ),
+            None
+        );
+        assert_eq!(
+            normalize_raw_input_path(
+                r"\\?\ACPI#MSI0007#4&2c29d78a&0#{884b96c356ef-11d1-bc8c-00a0c91405dd}"
+            ),
+            None
+        );
+        assert_eq!(
+            normalize_raw_input_path(
+                r"\\?\ACPI#MSI0007#4&2c29d78a&0#{884b96c3-56ef-11d1-bc8c-00a0c91405dz}"
+            ),
             None
         );
         assert_eq!(
@@ -844,6 +919,85 @@ mod tests {
                 weak.upgrade().is_none(),
                 "SubclassState Arc must drop cleanly to 0 after WM_NCDESTROY + guard drop"
             );
+        }
+
+        // Scenario 3: Off-thread `RawInputGuard::drop` closes `tx` immediately while
+        // `hwnd` is still alive, and `WM_NCDESTROY` releases the subclass ref cleanly.
+        {
+            let hwnd = create_message_only_window();
+            let (tx, mut rx) = iced::futures::channel::mpsc::unbounded();
+            let guard = attach_raw_input_to_hwnd(hwnd, tx)
+                .expect("attach_raw_input_to_hwnd must succeed for off-thread drop scenario");
+            let weak = guard.downgrade_state();
+
+            std::thread::spawn(move || {
+                drop(guard);
+            })
+            .join()
+            .expect("off-thread drop worker must succeed");
+
+            // Channel must close IMMEDIATELY on off-thread drop (before DestroyWindow).
+            assert_eq!(
+                poll_ready(rx.next()),
+                None,
+                "off-thread guard drop must immediately clear tx and close receiver"
+            );
+            assert!(
+                !registered_devices()
+                    .iter()
+                    .any(|d| d.usUsagePage == 0x01 && d.usUsage == 0x06),
+                "off-thread drop of last guard must remove Raw Input registration"
+            );
+            assert_eq!(
+                weak.strong_count(),
+                1,
+                "only the subclass's Arc ref should remain until WM_NCDESTROY"
+            );
+
+            unsafe {
+                DestroyWindow(hwnd as _);
+            }
+            assert!(
+                weak.upgrade().is_none(),
+                "WM_NCDESTROY must release the remaining subclass Arc ref cleanly"
+            );
+        }
+
+        // Scenario 4: Overlapping guards — dropping an older guard off-thread while a
+        // newer guard is active must NOT unregister Raw Input until the last guard drops.
+        {
+            let hwnd = create_message_only_window();
+            let (tx1, mut rx1) = iced::futures::channel::mpsc::unbounded();
+            let (tx2, _rx2) = iced::futures::channel::mpsc::unbounded();
+
+            let guard1 = attach_raw_input_to_hwnd(hwnd, tx1).expect("first attach must succeed");
+            let guard2 = attach_raw_input_to_hwnd(hwnd, tx2).expect("second attach must succeed");
+
+            std::thread::spawn(move || {
+                drop(guard1);
+            })
+            .join()
+            .expect("off-thread drop of guard1 must succeed");
+
+            assert_eq!(poll_ready(rx1.next()), None, "guard1 channel must close immediately");
+            assert!(
+                registered_devices()
+                    .iter()
+                    .any(|d| d.usUsagePage == 0x01 && d.usUsage == 0x06 && d.dwFlags == 0),
+                "keyboard Raw Input must remain registered while guard2 is active"
+            );
+
+            drop(guard2);
+            assert!(
+                !registered_devices()
+                    .iter()
+                    .any(|d| d.usUsagePage == 0x01 && d.usUsage == 0x06),
+                "keyboard Raw Input must be unregistered once final guard drops"
+            );
+
+            unsafe {
+                DestroyWindow(hwnd as _);
+            }
         }
     }
 }

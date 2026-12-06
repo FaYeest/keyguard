@@ -276,31 +276,32 @@ mod tests {
         let (out_tx, out_rx) = mpsc::channel::<Instant>();
 
         let handle = thread::spawn(move || {
-            run_debouncer(&rx, Duration::from_millis(40), || {
+            run_debouncer(&rx, Duration::from_millis(100), || {
                 out_tx.send(Instant::now()).is_ok()
             });
         });
 
-        // Burst 1: 5 rapid signals inside the 40ms quiet window -> exactly 1 emission
+        // Burst 1: 5 rapid signals inside the 100ms quiet window -> exactly 1 emission
+        // (100ms window with 10ms sleeps gives wide margin over Windows' 15.6ms timer tick).
         for _ in 0..5 {
             tx.try_send(()).unwrap();
-            thread::sleep(Duration::from_millis(8));
+            thread::sleep(Duration::from_millis(10));
         }
 
         let first = out_rx
-            .recv_timeout(Duration::from_millis(300))
+            .recv_timeout(Duration::from_millis(600))
             .expect("expected first debounced emission");
 
         // Ensure no duplicate second emission from burst 1
         assert!(
-            out_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            out_rx.recv_timeout(Duration::from_millis(150)).is_err(),
             "burst 1 should collapse into a single debounced tick"
         );
 
         // Burst 2: single event after quiet window -> second emission
         tx.try_send(()).unwrap();
         let second = out_rx
-            .recv_timeout(Duration::from_millis(300))
+            .recv_timeout(Duration::from_millis(600))
             .expect("expected second debounced emission");
         assert!(second > first);
 
