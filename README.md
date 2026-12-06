@@ -1,5 +1,8 @@
 # KeyGuard — Laptop Keyboard Manager
 
+[![KeyGuard CI/CD](https://github.com/FaYeest/keyguard/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/FaYeest/keyguard/actions/workflows/ci-cd.yml)
+[![Latest Release](https://img.shields.io/github/v/release/FaYeest/keyguard?label=Release)](https://github.com/FaYeest/keyguard/releases/latest)
+
 **KeyGuard** (`keyguard.exe`) is a native Windows desktop utility written in Rust (`iced` + Win32 APIs) for safely identifying, temporarily disabling, and restoring laptop internal and external keyboards—without leaving you locked out of Windows.
 
 > **Bahasa Indonesia:** Dokumentasi lengkap dalam Bahasa Indonesia tersedia di bagian kedua dokumen ini ([lompat ke versi Bahasa Indonesia](#keyguard--pengelola-keyboard-laptop-bahasa-indonesia)).
@@ -51,6 +54,19 @@ The original batch wrapper (archived in [`legacy/Keyboard-Internal-Manager-v2.ba
    - **Windows 10 / Older Builds (No `/force`):** KeyGuard runs `pnputil /disable-device "<InstanceId>"` without `/force`. If Windows refuses to disable a critical internal keyboard, KeyGuard detects the failure cleanly and explains that Windows 11 22H2+ `/force` support is required—without triggering a false countdown.
 6. **Atomic Local Persistence**
    - Aliases, theme/language preferences, managed disabled IDs, and bounded action history (last 200 entries) are stored atomically in `%LOCALAPPDATA%\KeyGuard\state.json` (write `.tmp` + rename). Corrupt files are backed up automatically (`state.json.corrupt.bak`) and recovered cleanly.
+
+### Download (Prebuilt Windows x64 Binary)
+
+Download the latest standalone Windows x64 executable directly from **[GitHub Releases](https://github.com/FaYeest/keyguard/releases/latest)** (built automatically via GitHub Actions with static CRT `+crt-static`—no Visual C++ Redistributable required):
+
+- **`keyguard.exe`** — standalone portable executable (double-click to run; prompts once for Administrator UAC).
+- **`keyguard-v<version>-windows-x64.zip`** — portable archive containing `keyguard.exe` and `README.md`.
+- **`SHA256SUMS.txt`** — verify download integrity in PowerShell:
+  ```powershell
+  Get-FileHash .\keyguard.exe -Algorithm SHA256
+  ```
+
+> **Automated CI/CD:** Every branch push and pull request runs automated unit tests, `-D warnings` checks, release builds, and read-only PE manifest/icon/CRT verification. Merges to `main` automatically publish a stable `v<version>` release whenever `Cargo.toml`'s version is new, or update the rolling `nightly` pre-release otherwise.
 
 ### Building & Testing Safely from Source
 
@@ -112,6 +128,19 @@ Skrip lama (diarsipkan di [`legacy/Keyboard-Internal-Manager-v2.bat`](legacy/Key
 4. **Raw Input Ramah Privasi (`RID_HEADER` Saja):** Mendaftarkan Raw Input dengan `dwFlags = 0` (**tidak pernah** `RIDEV_INPUTSINK`) sehingga hanya aktif saat jendela KeyGuard sedang fokus, dan hanya membaca header perangkat (`GetRawInputData(..., RID_HEADER, ...)`) untuk memperoleh ID perangkat—**tidak pernah** membaca `RID_INPUT` / `RAWKEYBOARD`, tombol yang ditekan, scan code, maupun karakter.
 5. **Kompatibilitas `/force` Windows 10 vs. Windows 11 22H2+:** KeyGuard mendeteksi dukungan `/force` dari versi Windows dan `pnputil /?`. Pada Windows 11 22H2+, keyboard internal kritis memerlukan centang konfirmasi `/force` sebelum menjalankan `pnputil /disable-device "<InstanceId>" /force` secara tersembunyi (`CREATE_NO_WINDOW`). Pada Windows 10 tanpa `/force`, KeyGuard menjalankan penonaktifan standar dan menampilkan pesan kompatibilitas yang jelas jika Windows menolaknya.
 6. **Penyimpanan Lokal Atomik:** Preferensi tema/bahasa, alias kustom, ID perangkat yang dinonaktifkan, dan histori aksi (maks. 200 entri) disimpan secara atomik ke `%LOCALAPPDATA%\KeyGuard\state.json`. File yang rusak dicadangkan otomatis (`state.json.corrupt.bak`) dan dipulihkan ke bawaan.
+
+### Unduh (Executable Windows x64 Siap Pakai)
+
+Unduh langsung file executable siap pakai dari halaman **[GitHub Releases](https://github.com/FaYeest/keyguard/releases/latest)** (dibangun otomatis oleh GitHub Actions dengan static CRT `+crt-static`—tidak perlu menginstal Visual C++ Redistributable):
+
+- **`keyguard.exe`** — satu file executable portabel (klik ganda untuk menjalankan; akan meminta izin UAC Administrator sekali).
+- **`keyguard-v<version>-windows-x64.zip`** — arsip portabel berisi `keyguard.exe` dan `README.md`.
+- **`SHA256SUMS.txt`** — verifikasi integritas file di PowerShell:
+  ```powershell
+  Get-FileHash .\keyguard.exe -Algorithm SHA256
+  ```
+
+> **CI/CD Otomatis:** Setiap push branch dan Pull Request otomatis menjalankan unit test, pemeriksaan `-D warnings`, build rilis, dan audit PE read-only (manifest UAC/DPI, ikon, static CRT). Setiap merge ke `main` otomatis menerbitkan rilis stabil `v<version>` saat versi di `Cargo.toml` baru, atau memperbarui pre-release `nightly` jika versi belum dinaikkan.
 
 ### Cara Build & Pengujian Aman dari Kode Sumber
 

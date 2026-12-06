@@ -1,0 +1,283 @@
+name: KeyGuard CI/CD
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  ci:
+    name: CI (Test, Lint & Build Windows x64)
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Extract package version from Cargo.toml
+        id: meta
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inPackage = $false
+          $version = $null
+          foreach ($line in Get-Content -LiteralPath 'Cargo.toml') {
+            if ($line -match '^\s*\[(.+)\]\s*$') {
+              $inPackage = ($Matches[1].Trim() -eq 'package')
+              continue
+            }
+            if ($inPackage -and $line -match '^\s*version\s*=\s*"([^"]+)"') {
+              $version = $Matches[1].Trim()
+              break
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            throw 'Failed to extract [package].version from Cargo.toml'
+          }
+          Write-Output "Detected KeyGuard version: $version"
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Run automated unit tests (safe, non-destructive)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Enforce zero compiler warnings (lib + bin)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo rustc --locked --lib -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo rustc --locked --bin keyguard -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build standalone release binary (+crt-static)
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify PE32+ metadata, UAC/DPI manifest, icon & static CRT (read-only)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\scripts\verify-release-binary.ps1 `
+            -Path 'target\x86_64-pc-windows-msvc\release\keyguard.exe' `
+            -RequireStaticCrt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package release artifacts & SHA-256 checksums
+        env:
+          KEYGUARD_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:KEYGUARD_VERSION
+          $exeSrc = 'target\x86_64-pc-windows-msvc\release\keyguard.exe'
+          $zipName = "keyguard-v$version-windows-x64.zip"
+
+          New-Item -ItemType Directory -Path 'dist' -Force | Out-Null
+          Copy-Item -LiteralPath $exeSrc -Destination 'dist\keyguard.exe' -Force
+
+          $stage = 'dist\_zip_stage'
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item -LiteralPath 'dist\keyguard.exe' -Destination "$stage\keyguard.exe" -Force
+          Copy-Item -LiteralPath 'README.md' -Destination "$stage\README.md" -Force
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\$zipName" -CompressionLevel Optimal -Force
+          Remove-Item -LiteralPath $stage -Recurse -Force
+
+          $checksumLines = @('keyguard.exe', $zipName) | ForEach-Object {
+            $hash = (Get-FileHash -LiteralPath "dist\$_" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $_"
+          }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $distDir = (Resolve-Path -LiteralPath 'dist').Path
+          [System.IO.File]::WriteAllText(
+            (Join-Path $distDir 'SHA256SUMS.txt'),
+            ($checksumLines -join "`n") + "`n",
+            $utf8NoBom
+          )
+
+          Get-ChildItem -Path 'dist' | Format-Table Name, Length -AutoSize
+          Get-Content -LiteralPath 'dist\SHA256SUMS.txt'
+
+      - name: Upload verified build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: keyguard-dist
+          path: dist
+          retention-days: 14
+          if-no-files-found: error
+
+  cd-release:
+    name: CD (Publish GitHub Release)
+    needs: [ci]
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download verified build artifact from CI
+        uses: actions/download-artifact@v4
+        with:
+          name: keyguard-dist
+          path: dist
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          KEYGUARD_VERSION: ${{ needs.ci.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:KEYGUARD_VERSION
+          $stableTag = "v$version"
+          $sha = $env:GITHUB_SHA
+          $shortSha = $sha.Substring(0, 7)
+          $zipStableName = "keyguard-v$version-windows-x64.zip"
+          $zipStablePath = "dist\$zipStableName"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $distDir = (Resolve-Path -LiteralPath 'dist').Path
+          $bt = '`'
+          $fence = '```'
+
+          function Test-ReleaseExists([string]$Tag) {
+            $prev = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            $null = & gh release view $Tag 2>&1
+            $found = ($LASTEXITCODE -eq 0)
+            $ErrorActionPreference = $prev
+            return $found
+          }
+
+          if (-not (Test-ReleaseExists $stableTag)) {
+            Write-Output "Publishing new stable release $stableTag at $shortSha..."
+            $checksums = (Get-Content -LiteralPath 'dist\SHA256SUMS.txt' -Raw).Trim()
+            $notes = @(
+              "## KeyGuard $stableTag (Windows x64)"
+              ""
+              "Standalone native Windows desktop executable (built with ${bt}+crt-static${bt} - no Visual C++ Redistributable required)."
+              ""
+              "### Downloads / Unduh"
+              "- **Direct Executable:** ${bt}keyguard.exe${bt} - single portable binary (double-click to run with UAC Administrator prompt)"
+              "- **Portable ZIP:** ${bt}$zipStableName${bt} - includes ${bt}keyguard.exe${bt} and bilingual ${bt}README.md${bt}"
+              "- **Checksums:** ${bt}SHA256SUMS.txt${bt}"
+              ""
+              "### SHA-256 Checksums"
+              "${fence}text"
+              $checksums
+              $fence
+              ""
+              "Verify in PowerShell / Verifikasi di PowerShell:"
+              "${fence}powershell"
+              "Get-FileHash .\keyguard.exe -Algorithm SHA256"
+              $fence
+            ) -join "`n"
+
+            & gh release create $stableTag `
+              'dist\keyguard.exe' `
+              $zipStablePath `
+              'dist\SHA256SUMS.txt' `
+              --target $sha `
+              --title "KeyGuard $stableTag" `
+              --latest `
+              --notes $notes `
+              --generate-notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Write-Output "Stable release $stableTag published successfully."
+          } else {
+            Write-Output "Stable release $stableTag already exists. Publishing rolling 'nightly' pre-release for $shortSha..."
+            $nightlyTag = 'nightly'
+            $zipNightlyName = 'keyguard-nightly-windows-x64.zip'
+            $zipNightlyPath = "dist\$zipNightlyName"
+            Copy-Item -LiteralPath $zipStablePath -Destination $zipNightlyPath -Force
+
+            $checksumLines = @('keyguard.exe', $zipNightlyName) | ForEach-Object {
+              $hash = (Get-FileHash -LiteralPath "dist\$_" -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $_"
+            }
+            [System.IO.File]::WriteAllText(
+              (Join-Path $distDir 'SHA256SUMS.txt'),
+              ($checksumLines -join "`n") + "`n",
+              $utf8NoBom
+            )
+
+            $checksums = (Get-Content -LiteralPath 'dist\SHA256SUMS.txt' -Raw).Trim()
+            $commitSubject = (& git log -1 --pretty=%s $sha).Trim()
+            $nightlyNotesPath = Join-Path $distDir 'nightly-notes.md'
+            $nightlyNotes = @(
+              "## KeyGuard Nightly Build (${bt}main${bt} @ ${bt}$shortSha${bt})"
+              ""
+              "Automated CI/CD build from ${bt}main${bt} (crate version ${bt}$version${bt})."
+              "Stable release ${bt}$stableTag${bt} remains untouched. Bump ${bt}version${bt} in ${bt}Cargo.toml${bt} to publish the next stable release."
+              ""
+              "- **Commit:** ${bt}$sha${bt} - $commitSubject"
+              ""
+              "### SHA-256 Checksums"
+              "${fence}text"
+              $checksums
+              $fence
+            ) -join "`n"
+            [System.IO.File]::WriteAllText($nightlyNotesPath, $nightlyNotes, $utf8NoBom)
+
+            if (-not (Test-ReleaseExists $nightlyTag)) {
+              & gh release create $nightlyTag `
+                'dist\keyguard.exe' `
+                $zipNightlyPath `
+                'dist\SHA256SUMS.txt' `
+                --target $sha `
+                --title "KeyGuard Nightly (v$version @ $shortSha)" `
+                --prerelease `
+                --notes-file $nightlyNotesPath
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } else {
+              & git tag -f $nightlyTag $sha
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              & git push --force origin "refs/tags/$nightlyTag"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+              & gh release upload $nightlyTag `
+                'dist\keyguard.exe' `
+                $zipNightlyPath `
+                'dist\SHA256SUMS.txt' `
+                --clobber
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+              & gh release edit $nightlyTag `
+                --target $sha `
+                --title "KeyGuard Nightly (v$version @ $shortSha)" `
+                --notes-file $nightlyNotesPath `
+                --prerelease `
+                --latest=false
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            Write-Output "Rolling 'nightly' pre-release updated at $shortSha."
+          }
