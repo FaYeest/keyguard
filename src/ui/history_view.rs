@@ -171,7 +171,7 @@ fn build_recovery_section<'a>(
                 state
                     .countdown
                     .as_ref()
-                    .is_some_and(|c| c.seconds_left == 0),
+                    .is_some_and(|c| c.revert_failure.is_some() || c.seconds_left == 0),
                 lang,
                 tokens,
                 is_dark,
@@ -276,6 +276,8 @@ fn recovery_row<'a>(
                 text(item.instance_id)
                     .size(11.5)
                     .font(mono_font())
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill)
                     .color(tokens.text_muted),
                 meta_badges,
             ]
@@ -328,41 +330,7 @@ fn build_history_section<'a>(
         .style(move |_| card_style(tokens, tokens.border, 1.0, tokens.surface))
         .into()
     } else {
-        let col_headers = row![
-            container(
-                text(tr(lang, TextKey::HistoryColTime))
-                    .size(11.5)
-                    .font(semibold_font())
-                    .color(tokens.text_muted)
-            )
-            .width(Length::Fixed(148.0)),
-            container(
-                text(tr(lang, TextKey::HistoryColAction))
-                    .size(11.5)
-                    .font(semibold_font())
-                    .color(tokens.text_muted)
-            )
-            .width(Length::Fixed(104.0)),
-            container(
-                text(tr(lang, TextKey::HistoryColDevice))
-                    .size(11.5)
-                    .font(semibold_font())
-                    .color(tokens.text_muted)
-            )
-            .width(Length::FillPortion(3)),
-            container(
-                text(tr(lang, TextKey::HistoryColOutcome))
-                    .size(11.5)
-                    .font(semibold_font())
-                    .color(tokens.text_muted)
-            )
-            .width(Length::FillPortion(2)),
-        ]
-        .spacing(8)
-        .padding([4, 10])
-        .width(Length::Fill);
-
-        let mut rows = Column::new().spacing(6).width(Length::Fill).push(col_headers);
+        let mut rows = Column::new().spacing(8).width(Length::Fill);
         for entry in state.persisted.history.iter().rev() {
             rows = rows.push(history_row(entry, lang, tokens, is_dark));
         }
@@ -392,52 +360,79 @@ fn history_row<'a>(
     };
 
     let outcome_accent = outcome_color(&entry.outcome, tokens);
-    let outcome_text = match entry.exit_code {
-        Some(code) => format!("{} (exit {code})", entry.outcome),
-        None => entry.outcome.clone(),
-    };
+    let outcome_label = localize_outcome(&entry.outcome, lang);
 
-    let mut outcome_col = Column::new()
-        .spacing(3)
-        .width(Length::FillPortion(2))
-        .push(badge(outcome_text, outcome_accent, is_dark));
+    let mut top_row = row![
+        text(format_timestamp(&entry.timestamp_utc))
+            .size(11.5)
+            .font(mono_font())
+            .color(tokens.text_muted),
+        badge(action_label, action_accent, is_dark),
+        space::horizontal(),
+        badge(outcome_label, outcome_accent, is_dark),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    if let Some(code) = entry.exit_code {
+        let exit_label = format!("({} {code})", tr(lang, TextKey::HistoryExitCodePrefix));
+        top_row = top_row.push(
+            text(exit_label)
+                .size(11.5)
+                .font(mono_font())
+                .color(tokens.text_muted),
+        );
+    }
+
+    let mut card_col = Column::new()
+        .spacing(4)
+        .width(Length::Fill)
+        .push(top_row)
+        .push(
+            text(entry.display_name.as_str())
+                .size(13)
+                .font(semibold_font()),
+        )
+        .push(
+            text(entry.instance_id.as_str())
+                .size(11)
+                .font(mono_font())
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .color(tokens.text_muted),
+        );
 
     let detail = entry.detail.trim();
     if !detail.is_empty() {
-        outcome_col = outcome_col.push(text(detail).size(11.5).color(tokens.text_muted));
+        card_col = card_col.push(
+            text(detail)
+                .size(11.5)
+                .width(Length::Fill)
+                .color(tokens.text_muted),
+        );
     }
 
-    container(
-        row![
-            container(
-                text(format_timestamp(&entry.timestamp_utc))
-                    .size(11.5)
-                    .font(mono_font())
-                    .color(tokens.text_muted)
-            )
-            .width(Length::Fixed(148.0)),
-            container(badge(action_label, action_accent, is_dark)).width(Length::Fixed(104.0)),
-            column![
-                text(entry.display_name.as_str())
-                    .size(12.5)
-                    .font(semibold_font()),
-                text(entry.instance_id.as_str())
-                    .size(11)
-                    .font(mono_font())
-                    .color(tokens.text_muted),
-            ]
-            .spacing(2)
-            .width(Length::FillPortion(3)),
-            outcome_col,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Start)
-        .width(Length::Fill),
-    )
-    .padding([8, 10])
-    .width(Length::Fill)
-    .style(move |_| card_style(tokens, tokens.border, 1.0, tokens.surface))
-    .into()
+    container(card_col)
+        .padding([9, 11])
+        .width(Length::Fill)
+        .style(move |_| card_style(tokens, tokens.border, 1.0, tokens.surface))
+        .into()
+}
+
+fn localize_outcome(outcome: &str, lang: Language) -> String {
+    let trimmed = outcome.trim();
+    if trimmed.eq_ignore_ascii_case("Applied") {
+        tr(lang, TextKey::OutcomeApplied).to_string()
+    } else if trimmed.eq_ignore_ascii_case("RebootRequired") {
+        tr(lang, TextKey::OutcomeRebootRequired).to_string()
+    } else if trimmed.eq_ignore_ascii_case("NeedsWin11Force") {
+        tr(lang, TextKey::OutcomeNeedsWin11Force).to_string()
+    } else if trimmed.eq_ignore_ascii_case("Failed") {
+        tr(lang, TextKey::OutcomeFailed).to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn outcome_color(outcome: &str, tokens: PaletteTokens) -> Color {
@@ -453,9 +448,72 @@ fn outcome_color(outcome: &str, tokens: PaletteTokens) -> Color {
 
 fn format_timestamp(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() >= 19 && trimmed.as_bytes()[10] == b'T' {
-        format!("{} {}Z", &trimmed[..10], &trimmed[11..19])
-    } else {
-        trimmed.to_string()
+    if let Some(prefix) = trimmed.get(..19) {
+        if prefix.is_ascii() && prefix.as_bytes()[10] == b'T' {
+            return format!("{} {}Z", &prefix[..10], &prefix[11..19]);
+        }
+    }
+    trimmed.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_timestamp_valid_and_multibyte_utf8_no_panic() {
+        assert_eq!(
+            format_timestamp("2026-12-06T12:34:56Z"),
+            "2026-12-06 12:34:56Z"
+        );
+        assert_eq!(
+            format_timestamp("  2026-12-06T12:34:56.789012+00:00  "),
+            "2026-12-06 12:34:56Z"
+        );
+        assert_eq!(format_timestamp(""), "");
+        assert_eq!(format_timestamp("2026-12-06"), "2026-12-06");
+
+        // Adversarial UTF-8: byte 10 is b'T' while byte 19 lands inside 2-byte 'é' (bytes 18..20).
+        let straddles_19 = "2026-12-06T12:34:5é";
+        assert_eq!(straddles_19.as_bytes()[10], b'T');
+        assert!(!straddles_19.is_char_boundary(19));
+        assert_eq!(format_timestamp(straddles_19), straddles_19);
+
+        // Adversarial UTF-8: multi-byte chars precede byte 10 == b'T'.
+        let multibyte_before_t = "éééééT1234567890123";
+        assert_eq!(multibyte_before_t.as_bytes()[10], b'T');
+        assert_eq!(format_timestamp(multibyte_before_t), multibyte_before_t);
+
+        // Adversarial UTF-8: multi-byte chars straddle both byte 10 and byte 19.
+        let straddles_10_and_19 = "ééééééééééé";
+        assert_eq!(format_timestamp(straddles_10_and_19), straddles_10_and_19);
+    }
+
+    #[test]
+    fn test_localize_outcome_en_id_and_fallback() {
+        assert_eq!(
+            localize_outcome("Applied", Language::En),
+            tr(Language::En, TextKey::OutcomeApplied)
+        );
+        assert_eq!(
+            localize_outcome("Applied", Language::Id),
+            tr(Language::Id, TextKey::OutcomeApplied)
+        );
+        assert_eq!(
+            localize_outcome("RebootRequired", Language::Id),
+            tr(Language::Id, TextKey::OutcomeRebootRequired)
+        );
+        assert_eq!(
+            localize_outcome("NeedsWin11Force", Language::Id),
+            tr(Language::Id, TextKey::OutcomeNeedsWin11Force)
+        );
+        assert_eq!(
+            localize_outcome("Failed", Language::Id),
+            tr(Language::Id, TextKey::OutcomeFailed)
+        );
+        assert_eq!(
+            localize_outcome("CustomLegacyOutcome", Language::Id),
+            "CustomLegacyOutcome"
+        );
     }
 }

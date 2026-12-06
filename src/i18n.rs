@@ -265,6 +265,11 @@ define_text_keys! {
     HistoryColOutcome => ("Outcome", "Hasil"),
     ActionDisable => ("Disable", "Nonaktifkan"),
     ActionEnable => ("Enable", "Aktifkan"),
+    OutcomeApplied => ("Applied", "Berhasil"),
+    OutcomeRebootRequired => ("Restart Required", "Perlu Restart"),
+    OutcomeNeedsWin11Force => ("Requires /force (Win 11)", "Perlu /force (Win 11)"),
+    OutcomeFailed => ("Failed", "Gagal"),
+    HistoryExitCodePrefix => ("exit", "kode"),
     BtnExportJson => ("Export JSON", "Ekspor JSON"),
     BtnExportTxt => ("Export TXT", "Ekspor TXT"),
     EmptyHistoryState => (
@@ -292,6 +297,10 @@ define_text_keys! {
     CloseGuardRevertFailedAlert => (
         "Closing blocked! KeyGuard failed to re-enable the pending keyboard automatically. Click Retry or open OSK to avoid lockout.",
         "Penutupan dibatalkan! KeyGuard gagal mengaktifkan kembali keyboard secara otomatis. Klik Coba Lagi atau buka OSK agar tidak terkunci."
+    ),
+    AutoRevertFailedAlert => (
+        "Auto-revert failed! KeyGuard could not re-enable this keyboard automatically after the countdown expired. Click Retry Re-Enable or open OSK to avoid lockout.",
+        "Pengembalian otomatis gagal! KeyGuard tidak dapat mengaktifkan kembali keyboard ini setelah hitung mundur habis. Klik Coba Aktifkan Lagi atau buka OSK agar tidak terkunci."
     ),
     BtnRetryRevert => ("Retry Re-Enable", "Coba Aktifkan Lagi"),
     BtnDismiss => ("Dismiss", "Tutup"),

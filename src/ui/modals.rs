@@ -91,6 +91,8 @@ fn confirm_disable_modal<'a>(
             text(device.instance_id.as_str())
                 .size(11.5)
                 .font(mono_font())
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .width(Length::Fill)
                 .color(tokens.text_muted),
             row![
                 text(tr(lang, TextKey::ModalDisableRemainingPrefix))

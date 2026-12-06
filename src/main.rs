@@ -89,7 +89,11 @@ fn update(app: &mut KeyGuardApp, message: RuntimeMessage) -> Task<RuntimeMessage
     match message {
         RuntimeMessage::App(app_msg) => match app.state.update(app_msg) {
             SideEffect::None => Task::none(),
-            SideEffect::CloseWindow(window_id) => iced::window::close(window_id),
+            SideEffect::CloseWindow(window_id) => {
+                app.raw_input_guard = None;
+                app.raw_input_tx = None;
+                iced::window::close(window_id)
+            }
             SideEffect::CopyClipboard(text) => iced::clipboard::write(text),
             SideEffect::ExportDialog { format, content } => {
                 Task::perform(ui::save_export_dialog(format, content), |outcome| match outcome {

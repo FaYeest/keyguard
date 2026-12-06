@@ -273,7 +273,7 @@ fn primary_action_button<'a>(
         let is_retry = state
             .countdown
             .as_ref()
-            .is_some_and(|c| c.seconds_left == 0);
+            .is_some_and(|c| c.revert_failure.is_some() || c.seconds_left == 0);
         let label = tr(
             lang,
             if is_retry {
@@ -446,7 +446,10 @@ fn diag_row<'a>(
     tokens: PaletteTokens,
 ) -> Element<'a, Message> {
     let val_widget = if monospace {
-        text(value).size(12).font(mono_font())
+        text(value)
+            .size(12)
+            .font(mono_font())
+            .wrapping(text::Wrapping::WordOrGlyph)
     } else {
         text(value).size(12)
     };

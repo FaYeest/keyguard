@@ -54,12 +54,22 @@ pub struct ToastBanner {
     pub message: String,
 }
 
+/// Cause of a failed automatic revert attempt during a countdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountdownRevertFailure {
+    /// The 15-second auto-revert timer reached zero and re-enabling failed.
+    AutoTimeout,
+    /// The user attempted to close the window during countdown and re-enabling failed.
+    CloseGuard,
+}
+
 /// Active 15-second auto-revert countdown state following an immediate disable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevertCountdown {
     pub instance_id: String,
     pub display_name: String,
     pub seconds_left: u8,
+    pub revert_failure: Option<CountdownRevertFailure>,
 }
 
 /// Active modal dialog state.
@@ -936,6 +946,7 @@ impl AppState {
                     instance_id: current_device.instance_id.clone(),
                     display_name,
                     seconds_left: AUTO_REVERT_SECONDS,
+                    revert_failure: None,
                 });
                 self.toast = None;
                 self.save_persisted_state();
@@ -1027,18 +1038,23 @@ impl AppState {
             }
             ActionOutcome::Failed { exit_code, output }
             | ActionOutcome::NeedsWin11Force { exit_code, output } => {
-                // Only pin seconds_left to 0 for AutoTimeout/CloseGuard (preventing TickSecond
-                // spin-loops). Preserve remaining auto-revert time if a Manual retry fails.
-                if matches!(trigger, RevertTrigger::AutoTimeout | RevertTrigger::CloseGuard) {
+                // Only pin seconds_left to 0 and set revert_failure for AutoTimeout/CloseGuard
+                // (preventing TickSecond spin-loops). Preserve remaining auto-revert time if a
+                // Manual retry fails.
+                if let Some(failure_kind) = match trigger {
+                    RevertTrigger::AutoTimeout => Some(CountdownRevertFailure::AutoTimeout),
+                    RevertTrigger::CloseGuard => Some(CountdownRevertFailure::CloseGuard),
+                    RevertTrigger::Manual => None,
+                } {
                     if let Some(ref mut active) = self.countdown {
                         active.seconds_left = 0;
+                        active.revert_failure = Some(failure_kind);
                     }
                 }
                 let base_key = match trigger {
                     RevertTrigger::CloseGuard => TextKey::CloseGuardRevertFailedAlert,
-                    RevertTrigger::AutoTimeout | RevertTrigger::Manual => {
-                        TextKey::ToastActionFailed
-                    }
+                    RevertTrigger::AutoTimeout => TextKey::AutoRevertFailedAlert,
+                    RevertTrigger::Manual => TextKey::ToastActionFailed,
                 };
                 self.set_toast(
                     ToastLevel::Error,
@@ -1674,6 +1690,7 @@ mod tests {
                 instance_id: ps2_id.clone(),
                 display_name: "Standard PS/2 Keyboard".to_string(),
                 seconds_left: AUTO_REVERT_SECONDS,
+                revert_failure: None,
             })
         );
         assert!(state.persisted.is_managed_disabled(&ps2_id));
@@ -1889,6 +1906,10 @@ mod tests {
         );
         assert!(state_b.countdown.is_some());
         assert_eq!(state_b.countdown.as_ref().unwrap().seconds_left, 0);
+        assert_eq!(
+            state_b.countdown.as_ref().unwrap().revert_failure,
+            Some(CountdownRevertFailure::CloseGuard)
+        );
 
         // TickSecond while seconds_left == 0 must not spam Enable repeatedly.
         let calls_before_tick = backend_b.executed_actions().len();
@@ -2745,5 +2766,85 @@ mod tests {
         assert_eq!(toast.level, ToastLevel::Warning);
         assert!(toast.message.contains(tr(Language::En, TextKey::Win10NeedsForceBanner)));
         assert!(toast.message.contains(tr(Language::En, TextKey::ToastSaveStateFailed)));
+    }
+
+    #[test]
+    fn test_countdown_revert_failure_distinguishes_auto_timeout_and_close_guard() {
+        let dir = TempTestDir::new("revert-failure-kind");
+        let ps2 = internal_ps2(DeviceStatus::Enabled);
+        let ps2_id = ps2.instance_id.clone();
+        let usb = external_usb(
+            r"HID\VID_3434&PID_0221\7&1234&0&0000",
+            Some("Keychron K2 Pro"),
+            DeviceStatus::Enabled,
+        );
+
+        let backend = Arc::new(MockBackend::new(win11_caps(), vec![ps2.clone(), usb.clone()]));
+        backend.push_outcome(ActionOutcome::Applied); // Disable starts 15s countdown
+        backend.push_outcome(ActionOutcome::Failed {
+            exit_code: 5,
+            output: "Auto-revert failed".to_string(),
+        }); // AutoTimeout Enable fails
+        backend.push_outcome(ActionOutcome::Failed {
+            exit_code: 5,
+            output: "Manual retry failed".to_string(),
+        }); // Manual retry while failed preserves AutoTimeout
+        backend.push_outcome(ActionOutcome::Failed {
+            exit_code: 5,
+            output: "Close-guard failed".to_string(),
+        }); // CloseRequested upgrades to CloseGuard
+
+        let mut state = AppState::new(backend, dir.state_path(), Language::En, true);
+        state.update(Message::RequestDisable(ps2_id));
+        state.update(Message::ModalForceToggled(true));
+        state.update(Message::ConfirmDisableAction);
+        assert_eq!(state.countdown.as_ref().unwrap().revert_failure, None);
+
+        // Expire countdown via 15 ticks -> AutoTimeout failure.
+        for _ in 0..AUTO_REVERT_SECONDS {
+            state.update(Message::TickSecond);
+        }
+        let cd = state.countdown.as_ref().expect("countdown stays active on failure");
+        assert_eq!(cd.seconds_left, 0);
+        assert_eq!(cd.revert_failure, Some(CountdownRevertFailure::AutoTimeout));
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .unwrap()
+                .message
+                .contains(tr(Language::En, TextKey::AutoRevertFailedAlert))
+        );
+        assert!(
+            !state
+                .toast
+                .as_ref()
+                .unwrap()
+                .message
+                .contains(tr(Language::En, TextKey::CloseGuardRevertFailedAlert))
+        );
+
+        // Manual retry failure keeps AutoTimeout rather than falsely marking CloseGuard.
+        state.update(Message::RevertCountdownNow);
+        assert_eq!(
+            state.countdown.as_ref().unwrap().revert_failure,
+            Some(CountdownRevertFailure::AutoTimeout)
+        );
+
+        // Now attempting to close the window upgrades failure cause to CloseGuard.
+        let effect = state.update(Message::CloseRequested(iced::window::Id::unique()));
+        assert_eq!(effect, SideEffect::None);
+        assert_eq!(
+            state.countdown.as_ref().unwrap().revert_failure,
+            Some(CountdownRevertFailure::CloseGuard)
+        );
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .unwrap()
+                .message
+                .contains(tr(Language::En, TextKey::CloseGuardRevertFailedAlert))
+        );
     }
 }

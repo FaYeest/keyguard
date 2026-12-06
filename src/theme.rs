@@ -27,6 +27,7 @@ impl ThemePref {
 /// Semantic surface, border, Raw Input pulse, and status color tokens for KeyGuard views.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PaletteTokens {
+    pub bg: Color,
     pub surface: Color,
     pub card: Color,
     pub border: Color,
@@ -58,6 +59,7 @@ const LIGHT_PALETTE: Palette = Palette {
 };
 
 const DARK_TOKENS: PaletteTokens = PaletteTokens {
+    bg: DARK_PALETTE.background,
     surface: Color::from_rgb8(0x17, 0x1D, 0x26),
     card: Color::from_rgb8(0x1E, 0x26, 0x31),
     border: Color::from_rgb8(0x33, 0x41, 0x55),
@@ -71,6 +73,7 @@ const DARK_TOKENS: PaletteTokens = PaletteTokens {
 };
 
 const LIGHT_TOKENS: PaletteTokens = PaletteTokens {
+    bg: LIGHT_PALETTE.background,
     surface: Color::from_rgb8(0xEA, 0xEF, 0xF5),
     card: Color::from_rgb8(0xFF, 0xFF, 0xFF),
     border: Color::from_rgb8(0xCB, 0xD5, 0xE1),

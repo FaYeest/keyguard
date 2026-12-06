@@ -13,8 +13,8 @@ use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding,
 use crate::i18n::{Language, TextKey, tr};
 use crate::model::OsCapabilities;
 use crate::state::{
-    ActiveTab, AppState, ExportFormat, Message, ModalState, RevertCountdown, ToastBanner,
-    ToastLevel,
+    ActiveTab, AppState, CountdownRevertFailure, ExportFormat, Message, ModalState,
+    RevertCountdown, ToastBanner, ToastLevel,
 };
 use crate::theme::{PaletteTokens, ThemePref, palette_tokens};
 
@@ -248,29 +248,40 @@ fn tab_bar<'a>(
         .into()
 }
 
+fn countdown_banner_body(countdown: &RevertCountdown, lang: Language) -> String {
+    match countdown.revert_failure {
+        Some(CountdownRevertFailure::CloseGuard) => {
+            tr(lang, TextKey::CloseGuardRevertFailedAlert).to_string()
+        }
+        Some(CountdownRevertFailure::AutoTimeout) => {
+            tr(lang, TextKey::AutoRevertFailedAlert).to_string()
+        }
+        None if countdown.seconds_left == 0 => {
+            tr(lang, TextKey::AutoRevertFailedAlert).to_string()
+        }
+        None => format!(
+            "{} {}{}",
+            tr(lang, TextKey::CountdownMessagePrefix),
+            countdown.seconds_left,
+            tr(lang, TextKey::CountdownSecondsSuffix)
+        ),
+    }
+}
+
 fn countdown_banner<'a>(
     countdown: &'a RevertCountdown,
     lang: Language,
     tokens: PaletteTokens,
     is_dark: bool,
 ) -> Element<'a, Message> {
-    let revert_failed = countdown.seconds_left == 0;
+    let revert_failed = countdown.revert_failure.is_some() || countdown.seconds_left == 0;
     let accent = if revert_failed {
         tokens.danger
     } else {
         tokens.warning
     };
 
-    let body_text = if revert_failed {
-        tr(lang, TextKey::CloseGuardRevertFailedAlert).to_string()
-    } else {
-        format!(
-            "{} {}{}",
-            tr(lang, TextKey::CountdownMessagePrefix),
-            countdown.seconds_left,
-            tr(lang, TextKey::CountdownSecondsSuffix)
-        )
-    };
+    let body_text = countdown_banner_body(countdown, lang);
 
     let revert_label = tr(
         lang,
@@ -491,27 +502,39 @@ pub(crate) fn mono_font() -> Font {
     Font::MONOSPACE
 }
 
+fn composite_over(fg: Color, bg: Color) -> Color {
+    let a = fg.a.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    Color {
+        r: (fg.r * a + bg.r * inv).clamp(0.0, 1.0),
+        g: (fg.g * a + bg.g * inv).clamp(0.0, 1.0),
+        b: (fg.b * a + bg.b * inv).clamp(0.0, 1.0),
+        a: 1.0,
+    }
+}
+
+pub(crate) fn badge_style(accent: Color, is_dark: bool) -> container::Style {
+    let tokens = palette_tokens(is_dark);
+    let fill = if is_dark { tokens.bg } else { tokens.card };
+    container::Style {
+        background: Some(fill.into()),
+        border: Border {
+            color: accent,
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
 pub(crate) fn badge<'a>(
     label: impl Into<String>,
     accent: Color,
     is_dark: bool,
 ) -> Element<'a, Message> {
-    let bg_alpha = if is_dark { 0.16 } else { 0.11 };
-    let border_alpha = if is_dark { 0.48 } else { 0.36 };
     container(text(label.into()).size(11.5).font(semibold_font()).color(accent))
         .padding([3, 8])
-        .style(move |_| container::Style {
-            background: Some(Color { a: bg_alpha, ..accent }.into()),
-            border: Border {
-                color: Color {
-                    a: border_alpha,
-                    ..accent
-                },
-                width: 1.0,
-                radius: 999.0.into(),
-            },
-            ..container::Style::default()
-        })
+        .style(move |_| badge_style(accent, is_dark))
         .into()
 }
 
@@ -580,15 +603,20 @@ pub(crate) fn card_style(
 }
 
 pub(crate) fn tinted_box_style(accent: Color, is_dark: bool) -> container::Style {
-    let bg_alpha = if is_dark { 0.14 } else { 0.09 };
-    let border_alpha = if is_dark { 0.55 } else { 0.42 };
+    let tokens = palette_tokens(is_dark);
+    let base = if is_dark { tokens.bg } else { tokens.card };
+    let tint_alpha = if is_dark { 0.08 } else { 0.06 };
+    let fill = composite_over(
+        Color {
+            a: tint_alpha,
+            ..accent
+        },
+        base,
+    );
     container::Style {
-        background: Some(Color { a: bg_alpha, ..accent }.into()),
+        background: Some(fill.into()),
         border: Border {
-            color: Color {
-                a: border_alpha,
-                ..accent
-            },
+            color: accent,
             width: 1.0,
             radius: 10.0.into(),
         },
@@ -742,9 +770,12 @@ mod tests {
     use crate::model::{
         ActionKind, ActionOutcome, DeviceOrigin, DeviceStatus, KeyboardDevice, OsCapabilities,
     };
-    use crate::state::{ActiveTab, AppState, ModalState, RevertCountdown, ToastBanner, ToastLevel};
+    use crate::state::{
+        ActiveTab, AppState, CountdownRevertFailure, ModalState, RevertCountdown, ToastBanner,
+        ToastLevel,
+    };
     use crate::storage::HistoryEntry;
-    use crate::theme::ThemePref;
+    use crate::theme::{ThemePref, keyguard_theme};
 
     struct SmokeBackend {
         devices: Vec<KeyboardDevice>,
@@ -923,11 +954,19 @@ mod tests {
                             instance_id: r"ACPI\MSI0007\4&2C29D78A&0".to_string(),
                             display_name: "Laptop Internal".to_string(),
                             seconds_left: 12,
+                            revert_failure: None,
                         }),
                         Some(RevertCountdown {
                             instance_id: r"ACPI\MSI0007\4&2C29D78A&0".to_string(),
                             display_name: "Laptop Internal".to_string(),
                             seconds_left: 0,
+                            revert_failure: Some(CountdownRevertFailure::AutoTimeout),
+                        }),
+                        Some(RevertCountdown {
+                            instance_id: r"ACPI\MSI0007\4&2C29D78A&0".to_string(),
+                            display_name: "Laptop Internal".to_string(),
+                            seconds_left: 0,
+                            revert_failure: Some(CountdownRevertFailure::CloseGuard),
                         }),
                     ] {
                         state.countdown = countdown;
@@ -979,6 +1018,7 @@ mod tests {
             instance_id: r"acpi\msi0007\4&2c29d78a&0".to_string(),
             display_name: "Laptop Internal".to_string(),
             seconds_left: 10,
+            revert_failure: None,
         });
         assert_eq!(history_view::recovery_item_count(&state), 2);
 
@@ -987,7 +1027,133 @@ mod tests {
             instance_id: r"HID\VID_9999&PID_0001\7&CUSTOM&0".to_string(),
             display_name: "Custom Unlisted".to_string(),
             seconds_left: 10,
+            revert_failure: None,
         });
         assert_eq!(history_view::recovery_item_count(&state), 3);
+    }
+
+    fn srgb_channel_to_linear(c: f32) -> f64 {
+        let c = f64::from(c.clamp(0.0, 1.0));
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance(color: Color) -> f64 {
+        0.2126 * srgb_channel_to_linear(color.r)
+            + 0.7152 * srgb_channel_to_linear(color.g)
+            + 0.0722 * srgb_channel_to_linear(color.b)
+    }
+
+    fn wcag_contrast_ratio(fg: Color, bg: Color) -> f64 {
+        let l1 = relative_luminance(fg);
+        let l2 = relative_luminance(bg);
+        let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    fn extract_solid_bg(style: container::Style) -> Color {
+        match style.background {
+            Some(Background::Color(color)) => color,
+            other => panic!("expected solid Background::Color, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_badge_and_tinted_box_wcag_aa_contrast_across_all_surfaces() {
+        for is_dark in [false, true] {
+            let pref = if is_dark {
+                ThemePref::Dark
+            } else {
+                ThemePref::Light
+            };
+            let palette = keyguard_theme(pref, is_dark).palette();
+            let tokens = palette_tokens(is_dark);
+
+            let surfaces = [
+                ("bg", tokens.bg),
+                ("surface", tokens.surface),
+                ("card", tokens.card),
+                ("pulse_bg", tokens.pulse_bg),
+            ];
+            let accents = [
+                ("info", tokens.info),
+                ("success", tokens.success),
+                ("warning", tokens.warning),
+                ("danger", tokens.danger),
+                ("text_muted", tokens.text_muted),
+            ];
+
+            for (accent_name, accent) in accents {
+                let badge_bg = extract_solid_bg(badge_style(accent, is_dark));
+                let box_bg = extract_solid_bg(tinted_box_style(accent, is_dark));
+
+                for (surface_name, surface) in surfaces {
+                    let composited_badge_bg = composite_over(badge_bg, surface);
+                    let badge_ratio = wcag_contrast_ratio(accent, composited_badge_bg);
+                    assert!(
+                        badge_ratio >= 4.5,
+                        "badge({accent_name}) on {surface_name} (is_dark={is_dark}) contrast {badge_ratio:.2} < 4.5"
+                    );
+
+                    let composited_box_bg = composite_over(box_bg, surface);
+                    for (fg_name, fg) in [
+                        (accent_name, accent),
+                        ("text", palette.text),
+                        ("text_muted", tokens.text_muted),
+                    ] {
+                        let box_ratio = wcag_contrast_ratio(fg, composited_box_bg);
+                        assert!(
+                            box_ratio >= 4.5,
+                            "tinted_box({accent_name}) fg={fg_name} on {surface_name} (is_dark={is_dark}) contrast {box_ratio:.2} < 4.5"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_countdown_banner_distinguishes_auto_timeout_and_close_guard_copy() {
+        let active = RevertCountdown {
+            instance_id: r"ACPI\MSI0007\4&2C29D78A&0".to_string(),
+            display_name: "Laptop Internal".to_string(),
+            seconds_left: 9,
+            revert_failure: None,
+        };
+        let auto_failed = RevertCountdown {
+            instance_id: r"ACPI\MSI0007\4&2C29D78A&0".to_string(),
+            display_name: "Laptop Internal".to_string(),
+            seconds_left: 0,
+            revert_failure: Some(CountdownRevertFailure::AutoTimeout),
+        };
+        let close_failed = RevertCountdown {
+            instance_id: r"ACPI\MSI0007\4&2C29D78A&0".to_string(),
+            display_name: "Laptop Internal".to_string(),
+            seconds_left: 0,
+            revert_failure: Some(CountdownRevertFailure::CloseGuard),
+        };
+
+        for lang in [Language::En, Language::Id] {
+            let active_copy = countdown_banner_body(&active, lang);
+            assert!(active_copy.contains('9'));
+            assert!(active_copy.contains(tr(lang, TextKey::CountdownMessagePrefix)));
+
+            let auto_copy = countdown_banner_body(&auto_failed, lang);
+            assert_eq!(auto_copy, tr(lang, TextKey::AutoRevertFailedAlert));
+            assert_ne!(auto_copy, tr(lang, TextKey::CloseGuardRevertFailedAlert));
+
+            let close_copy = countdown_banner_body(&close_failed, lang);
+            assert_eq!(close_copy, tr(lang, TextKey::CloseGuardRevertFailedAlert));
+        }
+
+        // Verify full banner widget tree renders cleanly for all three states.
+        let mut state = build_smoke_state();
+        for cd in [active, auto_failed, close_failed] {
+            state.countdown = Some(cd);
+            drop(view(&state));
+        }
     }
 }
