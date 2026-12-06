@@ -11,6 +11,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "keyguard"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "crisp", "tokio"] }
@@ -41,7 +42,3 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
-
-# Scaffold pins dependencies consumed across Tasks 2-9 (`iced`, `chrono`, `rfd`, `serde_json`).
-[lints.cargo]
-unused_dependencies = "allow"
