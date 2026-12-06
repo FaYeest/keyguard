@@ -52,8 +52,8 @@ const LIGHT_PALETTE: Palette = Palette {
     background: Color::from_rgb8(0xF3, 0xF5, 0xF8),
     text: Color::from_rgb8(0x0F, 0x17, 0x2A),
     primary: Color::from_rgb8(0x1D, 0x4E, 0xD8),
-    success: Color::from_rgb8(0x15, 0x80, 0x3D),
-    warning: Color::from_rgb8(0xB4, 0x53, 0x09),
+    success: Color::from_rgb8(0x16, 0x65, 0x34),
+    warning: Color::from_rgb8(0x92, 0x40, 0x0E),
     danger: Color::from_rgb8(0xB9, 0x1C, 0x1C),
 };
 
@@ -77,8 +77,8 @@ const LIGHT_TOKENS: PaletteTokens = PaletteTokens {
     pulse_border: Color::from_rgb8(0x02, 0x84, 0xC7),
     pulse_bg: Color::from_rgb8(0xE0, 0xF2, 0xFE),
     text_muted: Color::from_rgb8(0x47, 0x55, 0x69),
-    success: Color::from_rgb8(0x15, 0x80, 0x3D),
-    warning: Color::from_rgb8(0xB4, 0x53, 0x09),
+    success: Color::from_rgb8(0x16, 0x65, 0x34),
+    warning: Color::from_rgb8(0x92, 0x40, 0x0E),
     danger: Color::from_rgb8(0xB9, 0x1C, 0x1C),
     info: Color::from_rgb8(0x03, 0x69, 0xA1),
 };
@@ -212,47 +212,44 @@ mod tests {
                 "extended_palette().is_dark mismatch for is_dark={is_dark}"
             );
 
-            // WCAG AA (>= 4.5:1) checks for primary text on every text-bearing surface.
-            for (bg_name, bg) in [
+            let surfaces = [
                 ("background", palette.background),
                 ("surface", tokens.surface),
                 ("card", tokens.card),
                 ("pulse_bg", tokens.pulse_bg),
-            ] {
-                let ratio = palette.text.relative_contrast(bg);
-                assert!(
-                    ratio >= 4.5,
-                    "text contrast too low on {bg_name} (is_dark={is_dark}): {ratio:.2}"
-                );
-            }
+            ];
 
-            // WCAG AA (>= 4.5:1) checks for muted text on main surfaces.
-            for (bg_name, bg) in [
-                ("background", palette.background),
-                ("surface", tokens.surface),
-                ("card", tokens.card),
-            ] {
-                let ratio = tokens.text_muted.relative_contrast(bg);
-                assert!(
-                    ratio >= 4.5,
-                    "text_muted contrast too low on {bg_name} (is_dark={is_dark}): {ratio:.2}"
-                );
-            }
-
-            // Semantic status colors remain WCAG AA readable on cards and background.
+            // WCAG AA (>= 4.5:1) checks across ALL four text-bearing surfaces for primary text,
+            // muted text, and every semantic accent token.
             for (fg_name, fg) in [
+                ("text", palette.text),
+                ("text_muted", tokens.text_muted),
                 ("success", tokens.success),
                 ("warning", tokens.warning),
                 ("danger", tokens.danger),
                 ("info", tokens.info),
             ] {
-                for (bg_name, bg) in [("background", palette.background), ("card", tokens.card)] {
+                for (bg_name, bg) in surfaces {
                     let ratio = fg.relative_contrast(bg);
                     assert!(
                         ratio >= 4.5,
-                        "semantic {fg_name} contrast too low on {bg_name} (is_dark={is_dark}): {ratio:.2}"
+                        "{fg_name} contrast too low on {bg_name} (is_dark={is_dark}): {ratio:.2}"
                     );
                 }
+            }
+
+            // Extended palette base button/badge pairs also maintain WCAG AA (>= 4.5:1) contrast.
+            for (pair_name, pair) in [
+                ("primary.base", extended.primary.base),
+                ("success.base", extended.success.base),
+                ("warning.base", extended.warning.base),
+                ("danger.base", extended.danger.base),
+            ] {
+                let ratio = pair.text.relative_contrast(pair.color);
+                assert!(
+                    ratio >= 4.5,
+                    "extended {pair_name} text/color contrast too low (is_dark={is_dark}): {ratio:.2}"
+                );
             }
         }
     }
@@ -261,6 +258,7 @@ mod tests {
     fn test_parse_apps_use_light_theme_registry_values() {
         assert!(dark_mode_from_apps_use_light_theme(Some(0)));
         assert!(!dark_mode_from_apps_use_light_theme(Some(1)));
+        assert!(!dark_mode_from_apps_use_light_theme(Some(2)));
         assert!(dark_mode_from_apps_use_light_theme(None));
     }
 
