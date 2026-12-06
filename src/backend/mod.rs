@@ -1,6 +1,8 @@
 //! Backend abstraction (`KeyboardBackend`) and production Win32 implementation.
 
+pub mod hotplug;
 pub mod pnputil;
+pub mod raw_input;
 pub mod setupapi;
 
 use std::sync::OnceLock;
